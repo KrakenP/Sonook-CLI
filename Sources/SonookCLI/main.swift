@@ -157,10 +157,13 @@ struct SonookCLI {
           sonook project create --name <name> [--type audiobook|audio_drama|podcast] [--ambient] [--workspace <dir>] [--json]
           sonook project list [--workspace <dir>] [--json]
           sonook project path <project-id> [--workspace <dir>] [--json]
+          sonook project delete <project-id> [--keep-outputs] [--workspace <dir>] [--json]
 
           sonook model register --id <model-id> --kind <llm|tts|asr> --provider <provider-id> --path <dir>
                                 [--license <spdx>] [--quant <tag>] [--peak-mib <n>] [--workspace <dir>] [--json]
           sonook model list [--kind <llm|tts|asr>] [--workspace <dir>] [--json]
+          sonook model download <llm|vd|tts|asr|model-id> [--source modelscope|huggingface] [--out <dir>] [--workspace <dir>] [--json]
+          sonook model remove <model-id> [--workspace <dir>] [--json]
 
           sonook import <file> --project <id> [--encoding utf-8|utf-16le|utf-16be|gb18030] [--format txt|markdown|epub] [--workspace <dir>] [--json]
           sonook chapter list --project <id> [--workspace <dir>] [--json]
@@ -277,6 +280,11 @@ struct SonookCLI {
                     print("\(p.projectID)\t\(p.projectType.rawValue)\tambient=\(p.options.ambientAudioEnabled)\t\(p.name)\t\(outDir.path)")
                 }
             }
+        case "delete":
+            let args = try MaintenanceArguments(rest, flags: ["--keep-outputs"])
+            let report = try await engine.deleteProject(projectID: args.id, deleteOutputs: !args.flags.contains("--keep-outputs"))
+            if jsonMode { try printJSON(report) }
+            else { print("Deleted \(report.projectName) (\(report.projectID)), reclaimed \(report.reclaimedBytes) bytes.") }
         case "path":
             guard let projectID = option("--project", in: rest) ?? rest.first(where: { !$0.hasPrefix("-") }) else {
                 stderrWrite("Usage: sonook project path <project-id> [--workspace <dir>]\n"); exit(2)
@@ -306,6 +314,21 @@ struct SonookCLI {
         let engine = try SonookEngine(workspaceRoot: resolveWorkspaceURL(from: rest))
 
         switch action {
+        case "download":
+            try await downloadModel(rest, engine: engine, jsonMode: jsonMode)
+        case "remove":
+            let args = try MaintenanceArguments(rest)
+            let removed = try await engine.unregisterModel(modelID: args.id)
+            if jsonMode {
+                struct Result: Encodable {
+                    let schema_version: Int
+                    let model_id: String
+                    let removed: Bool
+                }
+                try printJSON(Result(schema_version: AudioCoreInfo.currentSchemaVersion, model_id: args.id, removed: removed))
+            } else {
+                print(removed ? "Unregistered \(args.id)." : "No registration for \(args.id).")
+            }
         case "register":
             guard let id = option("--id", in: rest),
                   let kindRaw = option("--kind", in: rest),

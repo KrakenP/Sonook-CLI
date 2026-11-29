@@ -60,14 +60,20 @@ sonook doctor
 
 在开发分支上，也可以运行 `swift build -c release` 和 `export PATH="$PWD/.build/release:$PATH"`，直接使用源码目录中的 CLI。尚未包含安装脚本的版本也能使用下方的分步制作命令。
 
-自行下载四个阶段所需的 MLX 兼容权重，把下面的路径替换为机器上的实际目录。各目录应包含模型配置、相应 Provider 需要的分词器文件和权重。注册后，引擎在工作区记录这些路径。[模型来源与许可](docs/THIRD_PARTY_LICENSES.md)
+用下面的命令可以从 ModelScope 下载并自动注册四个推荐模型。要从 Hugging Face 下载，加上 `--source huggingface`。中断后重跑同一命令即可续传。模型默认保存在 `<工作区>/models/<模型 ID>/`，也可以用 `--out <目录>` 指定模型目录。
+
+```sh
+for slot in llm vd tts asr; do sonook model download "$slot" || break; done
+```
+
+如果本机已有权重，可以直接注册现有目录。各目录应包含模型配置、相应 Provider 需要的分词器文件和权重。[模型来源与许可](docs/THIRD_PARTY_LICENSES.md)
 
 ```sh
 models="$HOME/Models"
-sonook model register --id story --kind llm --provider mlx-swift-lm --path "$models/Qwen3.5-9B-4bit"
-sonook model register --id audition --kind tts --provider qwen3-tts-voice-design --path "$models/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16"
-sonook model register --id voice --kind tts --provider voxcpm2-mlx --path "$models/VoxCPM2-8bit"
-sonook model register --id listen --kind asr --provider qwen3-asr-mlx --path "$models/Qwen3-ASR-1.7B"
+sonook model register --id qwen3.5-9b --kind llm --provider mlx-swift-lm --path "$models/Qwen3.5-9B-4bit"
+sonook model register --id qwen3-vd --kind tts --provider qwen3-tts-voice-design --path "$models/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16"
+sonook model register --id voxcpm2-8bit --kind tts --provider voxcpm2-mlx --path "$models/VoxCPM2-8bit"
+sonook model register --id qwen3-asr --kind asr --provider qwen3-asr-mlx --path "$models/Qwen3-ASR-1.7B"
 sonook model list
 ```
 
@@ -96,9 +102,9 @@ book=Tests/AudioCoreTests/Fixtures/p0-unit-sample.txt
 project=$(sonook project create --name "Ferry Studio" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["project_id"])')
 sonook import "$book" --project "$project"
 sonook chapter list --project "$project"
-sonook analyze --project "$project" --chapters 1 --llm story
+sonook analyze --project "$project" --chapters 1 --llm qwen3.5-9b
 sonook script show --project "$project"
-sonook generate --project "$project" --chapters 1 --audition-tts audition --main-tts voice --asr listen --run
+sonook generate --project "$project" --chapters 1 --audition-tts qwen3-vd --main-tts voxcpm2-8bit --asr qwen3-asr --run
 sonook review list --project "$project" --chapters 1
 sonook verify --project "$project" --chapters 1 --save-report
 ```
@@ -116,6 +122,7 @@ sonook project path "$project"
 ~/Sonook/
 ├── sonook.sqlite
 ├── assets/<kind>/<sha256>.<ext>
+├── models/<model-id>/
 ├── .tmp/
 └── outputs/<title>__<project-id>/
     ├── audiobooks/
@@ -125,6 +132,8 @@ sonook project path "$project"
 ```
 
 数据库保存项目、模型注册记录和任务状态。按内容哈希保存的内部资产包含私有制作素材。项目输出目录里有可收听的成品与时间轴、人物卡、审核报告和带版本的发行包。可以通过 `--workspace <目录>` 或环境变量 `SONOOK_WORKSPACE` 更换工作区。
+
+运行 `sonook project delete <项目 ID>` 会删除项目和它在工作区内的输出，加上 `--keep-outputs` 可以保留这些导出文件。原稿、原稿旁的成品目录和其他项目共用的资产都会保留。运行 `sonook model remove <模型 ID>` 可以注销模型，权重文件会保留在磁盘上。
 
 ## 在本机发布并连接播放器
 

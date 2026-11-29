@@ -28,11 +28,47 @@ public actor SQLiteWorkspaceStore: WorkspaceStoreProtocol {
     }
 
     public func project(id: String) async throws -> ProjectRecord? {
+        try readProject(id: id)
+    }
+
+    private func readProject(id: String) throws -> ProjectRecord? {
         try db.query("SELECT document FROM projects WHERE project_id=?", [id]) { try $0.document(ProjectRecord.self) }.first
+    }
+
+    public func deleteProject(projectID: String) async throws -> ProjectRecord {
+        try deleteProject(projectID: projectID, preparing: { _ in () }).project
+    }
+
+    /// Prepare the output cleanup against the same project revision and job state that will be deleted.
+    package func deleteProject<T: Sendable>(projectID: String, preparing: @Sendable (ProjectRecord) throws -> T)
+        throws -> (project: ProjectRecord, preparation: T) {
+        try db.transaction {
+            guard let project = try readProject(id: projectID) else { throw WorkflowStoreError.notFound(projectID) }
+            let running = try db.query("SELECT 1 FROM jobs WHERE project_id=? AND status=? LIMIT 1",
+                                       [projectID, JobStatus.running.rawValue]) { $0.integer(0) }
+            guard running.isEmpty else {
+                throw WorkflowStoreError.invalidStateTransition("Project has an active running job; cancel it before deleting.")
+            }
+            let preparation = try preparing(project)
+            for table in ["job_edges", "job_nodes"] {
+                try db.execute("DELETE FROM \(table) WHERE job_id IN (SELECT job_id FROM jobs WHERE project_id=?)", [projectID])
+            }
+            for table in ["jobs", "segment_approvals", "chapters", "source_documents", "chapter_memories",
+                          "scripts", "voice_catalogs", "assets", "soundscape_plans", "knowledge_chunks_fts",
+                          "knowledge_chunks", "knowledge_sources", "podcast_plans", "published_releases",
+                          "playback_events", "playback_cursors", "interactions", "projects"] {
+                try db.execute("DELETE FROM \(table) WHERE project_id=?", [projectID])
+            }
+            return (project, preparation)
+        }
     }
 
     public func listProjects() async throws -> [ProjectRecord] {
         try db.query("SELECT document FROM projects ORDER BY project_id") { try $0.document(ProjectRecord.self) }
+    }
+
+    package func projectCount() throws -> Int {
+        try db.query("SELECT COUNT(*) FROM projects") { $0.integer(0) }.first ?? 0
     }
 
     public func upsertModel(_ entry: ModelRegistryEntry) async throws {
@@ -51,6 +87,10 @@ public actor SQLiteWorkspaceStore: WorkspaceStoreProtocol {
     }
 
     public func model(id: String) async throws -> ModelRegistryEntry? { try readModel(id) }
+
+    public func removeModel(id: String) async throws -> Bool {
+        try db.execute("DELETE FROM models WHERE model_id=?", [id]) != 0
+    }
 
     public func listModels(kind: ModelKind?) async throws -> [ModelRegistryEntry] {
         try db.query("SELECT document FROM models WHERE (?1 IS NULL OR kind=?1) ORDER BY model_id", [kind?.rawValue]) {

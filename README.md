@@ -60,14 +60,20 @@ Add the PATH line to your shell profile for future sessions. The default prefix 
 
 For a development checkout, run `swift build -c release` and `export PATH="$PWD/.build/release:$PATH"` to use the CLI in place. The individual production commands below also work on a checkout that predates the installer.
 
-Download MLX-compatible weights for the four stages, then point the following commands at the actual directories on your machine. Each directory must include the configuration, tokenizer assets required by that provider and weights. Registration records the path in your workspace. [Model cards and licenses](docs/THIRD_PARTY_LICENSES.md)
+Download and register the recommended models from ModelScope with the commands below. To use Hugging Face, add `--source huggingface`. Repeating a command resumes an interrupted download. The default destination is `<workspace>/models/<model-id>/`. Use `--out <dir>` to choose the model directory.
+
+```sh
+for slot in llm vd tts asr; do sonook model download "$slot" || break; done
+```
+
+If the weights are already on disk, register the existing directories. Each directory must include the configuration, tokenizer assets required by that provider and weights. [Model cards and licenses](docs/THIRD_PARTY_LICENSES.md)
 
 ```sh
 models="$HOME/Models"
-sonook model register --id story --kind llm --provider mlx-swift-lm --path "$models/Qwen3.5-9B-4bit"
-sonook model register --id audition --kind tts --provider qwen3-tts-voice-design --path "$models/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16"
-sonook model register --id voice --kind tts --provider voxcpm2-mlx --path "$models/VoxCPM2-8bit"
-sonook model register --id listen --kind asr --provider qwen3-asr-mlx --path "$models/Qwen3-ASR-1.7B"
+sonook model register --id qwen3.5-9b --kind llm --provider mlx-swift-lm --path "$models/Qwen3.5-9B-4bit"
+sonook model register --id qwen3-vd --kind tts --provider qwen3-tts-voice-design --path "$models/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16"
+sonook model register --id voxcpm2-8bit --kind tts --provider voxcpm2-mlx --path "$models/VoxCPM2-8bit"
+sonook model register --id qwen3-asr --kind asr --provider qwen3-asr-mlx --path "$models/Qwen3-ASR-1.7B"
 sonook model list
 ```
 
@@ -96,9 +102,9 @@ book=Tests/AudioCoreTests/Fixtures/p0-unit-sample.txt
 project=$(sonook project create --name "Ferry Studio" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["project_id"])')
 sonook import "$book" --project "$project"
 sonook chapter list --project "$project"
-sonook analyze --project "$project" --chapters 1 --llm story
+sonook analyze --project "$project" --chapters 1 --llm qwen3.5-9b
 sonook script show --project "$project"
-sonook generate --project "$project" --chapters 1 --audition-tts audition --main-tts voice --asr listen --run
+sonook generate --project "$project" --chapters 1 --audition-tts qwen3-vd --main-tts voxcpm2-8bit --asr qwen3-asr --run
 sonook review list --project "$project" --chapters 1
 sonook verify --project "$project" --chapters 1 --save-report
 ```
@@ -116,6 +122,7 @@ sonook project path "$project"
 ~/Sonook/
 ├── sonook.sqlite
 ├── assets/<kind>/<sha256>.<ext>
+├── models/<model-id>/
 ├── .tmp/
 └── outputs/<title>__<project-id>/
     ├── audiobooks/
@@ -125,6 +132,8 @@ sonook project path "$project"
 ```
 
 The database holds projects, model registrations and job state. Content-addressed assets include private production material. The project output directory holds listening copies and timelines, character cards, review reports and versioned packs. Override the root with `--workspace <dir>` or set `SONOOK_WORKSPACE`.
+
+To remove a project and its workspace outputs, run `sonook project delete <project-id>`. Add `--keep-outputs` to retain those exports. Original manuscripts, sidecar exports and assets shared with other projects are preserved. `sonook model remove <model-id>` removes the registration and keeps the weights on disk.
 
 ## Publish locally and connect a player
 

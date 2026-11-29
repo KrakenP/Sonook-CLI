@@ -16,11 +16,13 @@ public enum ExportAudioMode: String, Codable, Equatable, Sendable {
 ///   - `characters/characters.voice-cards.md`
 ///   - `reports/verify_<chapterTag>.json`
 /// - `assets/<kind>/<sha256>.<ext>` — immutable content-addressed internal engine blobs
+/// - `models/<modelID>/` — downloaded model repositories and resumable partial files
 /// - `.tmp/` — transient atomic staging directory (cleaned by `doctor`)
 public enum SonookWorkspaceLayout: Sendable {
     public static let defaultRootFolderName = "Sonook"
     public static let outputsFolderName = "outputs"
     public static let assetsFolderName = "assets"
+    public static let modelsFolderName = "models"
     public static let tempFolderName = ".tmp"
     public static let audiobooksFolderName = "audiobooks"
     public static let charactersFolderName = "characters"
@@ -121,6 +123,15 @@ public enum SonookWorkspaceLayout: Sendable {
 
     public static func outputsRoot(workspaceRoot: URL) -> URL {
         workspaceRoot.appendingPathComponent(outputsFolderName, isDirectory: true)
+    }
+
+    public static func modelsDirectory(workspaceRoot: URL) -> URL {
+        workspaceRoot.appendingPathComponent(modelsFolderName, isDirectory: true)
+    }
+
+    public static func modelDirectory(workspaceRoot: URL, modelID: String) -> URL {
+        modelsDirectory(workspaceRoot: workspaceRoot)
+            .appendingPathComponent(sanitizeFileNameComponent(modelID, fallback: "model"), isDirectory: true)
     }
 
     public static func projectOutputDirectory(workspaceRoot: URL, project: ProjectRecord) -> URL {

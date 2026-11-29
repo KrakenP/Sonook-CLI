@@ -8,10 +8,7 @@ extension SQLiteWorkspaceStore {
     private var stagingDirectory: URL { rootDirectory.appendingPathComponent(".tmp", isDirectory: true) }
 
     private static func fileType(_ url: URL) throws -> mode_t? {
-        var info = stat()
-        if lstat(url.path, &info) == 0 { return info.st_mode & S_IFMT }
-        if errno == ENOENT { return nil }
-        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        try WorkspaceFileSystem.info(at: url).map { $0.st_mode & S_IFMT }
     }
 
     static func ensureDirectory(_ url: URL) throws {
@@ -162,9 +159,20 @@ extension SQLiteWorkspaceStore {
     }
 
     public func runStartupReconciliation() async throws -> OrphanGCReport {
+        try runStartupReconciliation(contentAddressedOnly: false).report
+    }
+
+    public func cleanupTemporaryFiles() async throws -> TempCleanupReport {
         try withAssetLock(LOCK_EX) {
-            let tempCount = try removeUnreferenced(in: stagingDirectory, prefix: "", keeping: [])
-            let (records, orphanCount) = try db.transaction {
+            let removed = try removeUnreferenced(in: stagingDirectory, prefix: "", keeping: [])
+            return TempCleanupReport(removedFiles: removed.files, reclaimedBytes: removed.bytes)
+        }
+    }
+
+    package func runStartupReconciliation(contentAddressedOnly: Bool) throws -> (report: OrphanGCReport, assetBytes: Int64) {
+        try withAssetLock(LOCK_EX) {
+            let tempFiles = contentAddressedOnly ? 0 : try removeUnreferenced(in: stagingDirectory, prefix: "", keeping: []).files
+            let (records, orphans) = try db.transaction {
                 let records = try db.query("SELECT document, relative_path FROM assets ORDER BY asset_id") { row in
                     let record = try row.document(AssetRecord.self)
                     guard row.text(1) == record.relativePath else {
@@ -176,7 +184,7 @@ extension SQLiteWorkspaceStore {
                     .volumeSupportsCaseSensitiveNames == true
                 let paths = Set(records.map { caseSensitive ? $0.relativePath : $0.relativePath.lowercased() })
                 let removed = try removeUnreferenced(in: assetsDirectory, prefix: "assets/", keeping: paths,
-                                                     caseSensitive: caseSensitive)
+                                                     caseSensitive: caseSensitive, contentAddressedOnly: contentAddressedOnly)
                 return (records, removed)
             }
             var missing: [String] = []
@@ -188,29 +196,42 @@ extension SQLiteWorkspaceStore {
                 case .corrupt: corrupt.append(record.assetID)
                 }
             }
-            return OrphanGCReport(removedTempFiles: tempCount, removedOrphanAssets: orphanCount,
-                                  missingReferencedAssetIDs: missing, corruptedAssetIDs: corrupt)
+            return (OrphanGCReport(removedTempFiles: tempFiles, removedOrphanAssets: orphans.files,
+                                   missingReferencedAssetIDs: missing, corruptedAssetIDs: corrupt), orphans.bytes)
         }
     }
 
     private func removeUnreferenced(in directory: URL, prefix: String, keeping paths: Set<String>,
-                                    caseSensitive: Bool = true) throws -> Int {
-        guard try Self.fileType(directory) == S_IFDIR else {
-            throw WorkflowStoreError.storageFailure("Invalid workspace directory during reconciliation")
+                                    caseSensitive: Bool = true, contentAddressedOnly: Bool = false) throws -> (files: Int, bytes: Int64) {
+        var removed = (files: 0, bytes: Int64(0))
+        // A damaged directory may have become a file or link. Preserve it if it shadows
+        // a reference, without scanning every surviving asset for each deleted segment.
+        let referencedDirectories = Set(paths.flatMap { path in
+            path.indices.filter { path[$0] == "/" }.map { String(path[..<$0]) }
+        })
+        let removeEmptyTempDirectory: (Int32, String) throws -> Void = { parent, name in
+            guard unlinkat(parent, name, AT_REMOVEDIR) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         }
-        var count = 0
-        for child in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
-            let name = child.lastPathComponent
-            let path = prefix + (caseSensitive ? name : name.lowercased())
-            if paths.contains(path) { continue }
-            if try Self.fileType(child) == S_IFDIR {
-                count += try removeUnreferenced(in: child, prefix: path + "/", keeping: paths, caseSensitive: caseSensitive)
-            } else if !paths.contains(where: { $0.hasPrefix(path + "/") }) {
-                try FileManager.default.removeItem(at: child)
-                count += 1
+        try WorkspaceFileSystem.walk(directory, afterDirectory: prefix.isEmpty ? removeEmptyTempDirectory : nil) { parent, name, relative, info in
+            let path = prefix + (caseSensitive ? relative : relative.lowercased())
+            guard !paths.contains(path) else { return false }
+            let type = info.st_mode & S_IFMT
+            if type == S_IFDIR {
+                return !contentAddressedOnly || (relative == name && AssetKind(rawValue: name) != nil)
             }
+            if contentAddressedOnly {
+                let parts = name.split(separator: ".", omittingEmptySubsequences: false)
+                guard type == S_IFREG, relative != name, parts.count == 2, Self.validExtension(String(parts[1])),
+                      parts[0].utf8.count == 64, parts[0].utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+                else { return false }
+            }
+            guard !referencedDirectories.contains(path) else { return false }
+            guard unlinkat(parent, name, 0) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            removed.files += 1
+            if type == S_IFREG { removed.bytes += info.st_size }
+            return false
         }
-        return count
+        return removed
     }
 
     private static func createTemp(at url: URL) throws -> FileHandle {
