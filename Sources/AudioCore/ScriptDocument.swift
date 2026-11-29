@@ -134,3 +134,15 @@ public struct ScriptDocument: Codable, Equatable, Sendable {
         case scriptRevision = "script_revision", segments
     }
 }
+
+extension ScriptDocument {
+    package mutating func replaceSegment(_ original: ScriptSegment, with replacement: ScriptSegment) throws {
+        guard original.chapterID == chapterID, replacement.chapterID == chapterID,
+              original.segmentID == replacement.segmentID, sourceDocumentRevision == replacement.sourceDocumentRevision,
+              let index = segments.firstIndex(where: { $0.segmentID == original.segmentID }),
+              segments[index] == original else {
+            throw WorkflowStoreError.invalidStateTransition("Segment \(original.segmentID) changed during regeneration")
+        }
+        segments[index] = replacement
+    }
+}

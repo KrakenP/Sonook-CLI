@@ -113,15 +113,11 @@ public enum SingleSegmentRegenerator: Sendable {
         guard let located = try await store.locateSegment(projectID: request.projectID, segmentID: request.segmentID) else {
             throw SpeechKitError.segmentNotFound(request.segmentID)
         }
-        guard var scriptDoc = try await store.loadScript(projectID: request.projectID, chapterID: located.chapterID),
-              let segIdx = scriptDoc.segments.firstIndex(where: { $0.segmentID == request.segmentID }) else {
-            throw SpeechKitError.scriptNotFound(located.chapterID)
-        }
         guard let catalog = try await store.loadCatalog(projectID: request.projectID) else {
             throw SpeechKitError.catalogNotFound(request.projectID)
         }
 
-        let originalSegment = scriptDoc.segments[segIdx]
+        let originalSegment = located.segment
         let previousAssetID = originalSegment.audioArtifactID
         let previousStatus = originalSegment.status
 
@@ -202,10 +198,9 @@ public enum SingleSegmentRegenerator: Sendable {
                     inputFingerprint: synthFP
                 )
             )
-            scriptDoc.segments[segIdx].direction = workingSegment.direction
-            scriptDoc.segments[segIdx].audioArtifactID = candidateAsset.assetID
-            scriptDoc.segments[segIdx].status = .verified
-            try await store.saveScript(scriptDoc, projectID: request.projectID)
+            workingSegment.audioArtifactID = candidateAsset.assetID
+            workingSegment.status = .verified
+            try await store.replaceSegment(originalSegment, with: workingSegment, projectID: request.projectID)
             return SegmentRegenerationResult(
                 projectID: request.projectID,
                 chapterID: located.chapterID,
@@ -321,10 +316,9 @@ public enum SingleSegmentRegenerator: Sendable {
         }
 
         if shouldSwap {
-            scriptDoc.segments[segIdx].direction = workingSegment.direction
-            scriptDoc.segments[segIdx].audioArtifactID = candidateAsset.assetID
-            scriptDoc.segments[segIdx].status = candidateStatus
-            try await store.saveScript(scriptDoc, projectID: request.projectID)
+            workingSegment.audioArtifactID = candidateAsset.assetID
+            workingSegment.status = candidateStatus
+            try await store.replaceSegment(originalSegment, with: workingSegment, projectID: request.projectID)
         }
 
         return SegmentRegenerationResult(

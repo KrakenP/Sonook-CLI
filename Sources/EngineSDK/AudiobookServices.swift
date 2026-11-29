@@ -574,7 +574,7 @@ extension SonookEngine {
             expectedPitchHz: expectedPitchHz
         )
 
-        let rt = self.runtime
+        let speech = interactiveSpeech
         progress("[Regenerate] Synthesizing single segment \(segmentID) (\(located.chapterID)) with \(mainEntry.modelID) (seed=\(seed))...")
         let result = try await SingleSegmentRegenerator.regenerate(
             request: req,
@@ -583,15 +583,11 @@ extension SonookEngine {
                 try PCMCodec.encodeWAVData(samples: samples, sampleRate: sr)
             },
             synthesize: { speechReq in
-                try await rt.withTTSLease(entry: mainEntry, priority: .interactive) { provider in
-                    try await provider.synthesize(speechReq)
-                }
+                try await speech.synthesize(speechReq, using: mainEntry)
             },
             transcribe: { asrReq in
                 progress("[Regenerate] Verifying single segment \(segmentID) with \(asrEntry.modelID)...")
-                return try await rt.withASRLease(entry: asrEntry, priority: .interactive) { provider in
-                    try await provider.transcribe(asrReq)
-                }
+                return try await speech.transcribe(asrReq, using: asrEntry)
             }
         )
         await runtime.unloadAllIdle()

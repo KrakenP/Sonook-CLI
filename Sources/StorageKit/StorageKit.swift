@@ -81,16 +81,48 @@ public actor SQLiteWorkspaceStore: WorkspaceStoreProtocol {
         }.first
     }
 
-    public func saveScript(_ script: ScriptDocument, projectID: String) async throws {
+    /// Returns the conflicting revision if another editor committed first.
+    package func saveCatalog(_ catalog: CharacterVoiceCatalog, replacingRevision expected: Int) throws -> Int? {
         try db.transaction {
-            try db.execute("""
-                INSERT INTO scripts(project_id, chapter_id, document) VALUES (?,?,?)
-                ON CONFLICT(project_id, chapter_id) DO UPDATE SET document=excluded.document
-                """, [projectID, script.chapterID, try encodedDocument(script)])
+            guard let revision = try db.query(
+                "SELECT json_extract(document, '$.revision') FROM voice_catalogs WHERE project_id=?", [catalog.projectID],
+                { $0.integer(0) }
+            ).first else { throw WorkflowStoreError.notFound(catalog.projectID) }
+            guard revision == expected else { return revision }
+            if catalog.revision != expected {
+                try db.execute("UPDATE voice_catalogs SET document=? WHERE project_id=?",
+                               [try encodedDocument(catalog), catalog.projectID])
+            }
+            return nil
+        }
+    }
+
+    public func saveScript(_ script: ScriptDocument, projectID: String) async throws {
+        try db.transaction { try writeScript(script, projectID: projectID) }
+    }
+
+    private func writeScript(_ script: ScriptDocument, projectID: String) throws {
+        try db.execute("""
+            INSERT INTO scripts(project_id, chapter_id, document) VALUES (?,?,?)
+            ON CONFLICT(project_id, chapter_id) DO UPDATE SET document=excluded.document
+            """, [projectID, script.chapterID, try encodedDocument(script)])
+    }
+
+    public func replaceSegment(_ original: ScriptSegment, with replacement: ScriptSegment, projectID: String) async throws {
+        try db.transaction {
+            guard var script = try readScript(projectID: projectID, chapterID: original.chapterID) else {
+                throw WorkflowStoreError.notFound(original.chapterID)
+            }
+            try script.replaceSegment(original, with: replacement)
+            try writeScript(script, projectID: projectID)
         }
     }
 
     public func loadScript(projectID: String, chapterID: String) async throws -> ScriptDocument? {
+        try readScript(projectID: projectID, chapterID: chapterID)
+    }
+
+    private func readScript(projectID: String, chapterID: String) throws -> ScriptDocument? {
         try db.query("SELECT document FROM scripts WHERE project_id=? AND chapter_id=?", [projectID, chapterID]) {
             try $0.document(ScriptDocument.self)
         }.first

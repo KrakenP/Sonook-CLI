@@ -429,6 +429,13 @@ extension SonookEngine {
         guard let catalog = try await store.loadCatalog(projectID: projectID) else {
             throw EngineSDKError.invalidInput("Character catalog missing for project \(projectID)")
         }
+        return try await planCacheInvalidation(project: project, catalog: catalog, chapterSpec: chapterSpec,
+                                               mainTTSModelID: mainTTSModelID)
+    }
+
+    func planCacheInvalidation(project: ProjectRecord, catalog: CharacterVoiceCatalog, chapterSpec: String? = nil,
+                               mainTTSModelID: String? = nil) async throws -> CacheInvalidationPlan {
+        let projectID = project.projectID
         let selectedChapters = try selectedProductionChapters(projectID: projectID, spec: chapterSpec)
         let mainEntry = try await resolveModelEntry(
             explicitID: mainTTSModelID ?? project.options.preferredMainTTSModelID,

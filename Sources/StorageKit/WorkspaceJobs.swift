@@ -237,8 +237,9 @@ extension SQLiteWorkspaceStore {
             let values = [timestamp(now), jobID]
             try db.execute("UPDATE jobs SET status='ready', cancel_requested=0, updated_at=?1 WHERE job_id=?2", values)
             try db.execute("""
-                UPDATE job_nodes SET status='pending', lease_owner=NULL, lease_expires_at=NULL, next_retry_at=NULL, updated_at=?1
-                WHERE job_id=?2 AND (status IN ('cancelled','paused') OR
+                UPDATE job_nodes SET status='pending', lease_owner=NULL, lease_expires_at=NULL, next_retry_at=NULL,
+                    attempt_count=CASE WHEN status='failed' THEN 0 ELSE attempt_count END, updated_at=?1
+                WHERE job_id=?2 AND (status IN ('cancelled','paused','failed') OR
                     (status IN ('running','verifying') AND julianday(lease_expires_at)<=julianday(?1)))
                 """, values)
             return try requireJob(jobID)

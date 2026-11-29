@@ -386,8 +386,19 @@ public protocol CatalogStoreProtocol: Sendable {
 public protocol ScriptStoreProtocol: Sendable {
     func saveScript(_ script: ScriptDocument, projectID: String) async throws
     func loadScript(projectID: String, chapterID: String) async throws -> ScriptDocument?
+    func replaceSegment(_ original: ScriptSegment, with replacement: ScriptSegment, projectID: String) async throws
     func listScripts(projectID: String) async throws -> [ScriptDocument]
     func locateSegment(projectID: String, segmentID: String) async throws -> LocatedSegment?
+}
+
+public extension ScriptStoreProtocol {
+    func replaceSegment(_ original: ScriptSegment, with replacement: ScriptSegment, projectID: String) async throws {
+        guard var script = try await loadScript(projectID: projectID, chapterID: original.chapterID) else {
+            throw WorkflowStoreError.notFound(original.chapterID)
+        }
+        try script.replaceSegment(original, with: replacement)
+        try await saveScript(script, projectID: projectID)
+    }
 }
 
 public protocol SourceCatalogStoreProtocol: Sendable {

@@ -69,11 +69,19 @@ public final class SonookEngine: Sendable {
     let playbackSync: PlaybackSyncEngine
     public let runtime: ModelResourceManager
 
-    public init(workspaceRoot: URL, memoryBudgetFraction: Double = 0.65) throws {
+    let interactiveSpeech: any InteractiveSpeechProviding
+
+    public convenience init(workspaceRoot: URL, memoryBudgetFraction: Double = 0.65) throws {
+        try self.init(workspaceRoot: workspaceRoot, memoryBudgetFraction: memoryBudgetFraction, interactiveSpeech: nil)
+    }
+
+    init(workspaceRoot: URL, memoryBudgetFraction: Double = 0.65,
+         interactiveSpeech: (any InteractiveSpeechProviding)?) throws {
         self.workspaceRoot = workspaceRoot
         self.store = try SQLiteWorkspaceStore(rootDirectory: workspaceRoot)
         self.playbackSync = PlaybackSyncEngine(store: store)
         self.runtime = ModelResourceManager(budgetFraction: memoryBudgetFraction)
+        self.interactiveSpeech = interactiveSpeech ?? runtime
     }
 
     // MARK: - Diagnostics
@@ -401,15 +409,20 @@ public final class SonookEngine: Sendable {
         clearStopHook: Bool = true,
         progress: (@Sendable (String) -> Void)? = nil
     ) async throws -> WorkflowRunReport {
+        try await resumeJob(jobID: jobID, clearStopHook: clearStopHook, progress: progress, onEvent: nil)
+    }
+
+    @_disfavoredOverload
+    public func resumeJob(
+        jobID: String,
+        clearStopHook: Bool = true,
+        progress: (@Sendable (String) -> Void)? = nil,
+        onEvent: (@Sendable (BuildProgressEvent) -> Void)? = nil
+    ) async throws -> WorkflowRunReport {
         guard let snap = try await store.jobSnapshot(jobID: jobID) else {
             throw EngineSDKError.jobNotFound(jobID)
         }
-        if clearStopHook, snap.job.workflowKind == "chapter-mlx",
-           let cfg = try? JSONDecoder().decode(ChapterMLXJobConfig.self, from: Data(snap.job.configJSON.utf8)),
-           cfg.stopAfterCompletedNodes != nil {
-            // Keep resume clean if the previous run used a test stop hook
-        }
-        let executor = try makeExecutor(for: snap, progress: progress, ignoreStopHook: clearStopHook)
+        let executor = try makeExecutor(for: snap, onEvent: onEvent, progress: progress, ignoreStopHook: clearStopHook)
         let engine = WorkflowEngine(store: store, artifactStore: store, executor: executor)
         let report = try await engine.resume(jobID: jobID, progress: progress)
         await runtime.unloadAllIdle()

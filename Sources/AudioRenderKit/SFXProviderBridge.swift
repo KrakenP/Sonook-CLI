@@ -102,6 +102,8 @@ public actor SubprocessSFXProvider: SFXProvider {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
+        let (termination, didExit) = AsyncStream<Void>.makeStream()
+        process.terminationHandler = { _ in didExit.finish() }
         let start = ContinuousClock.now
         let deadline = start + timeout
         try process.run()
@@ -121,7 +123,9 @@ public actor SubprocessSFXProvider: SFXProvider {
                 }
                 _ = kill(pid, SIGKILL)
                 process.terminate()
-                process.waitUntilExit()
+                // Observe termination even if the caller was cancelled or the child has already exited.
+                // waitUntilExit() can strand a cooperative thread in Foundation's nested run loop.
+                await Task { for await _ in termination {} }.value
             }
             throw error
         }

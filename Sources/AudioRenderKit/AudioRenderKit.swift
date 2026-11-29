@@ -247,32 +247,53 @@ public enum PCMCodec: Sendable {
         return (mono, sr)
     }
 
-    public static func writeWAV(samples: [Float], sampleRate: Int, to url: URL) throws {
+    private static func writeChunkedAudio(
+        samples: [Float],
+        sampleRate: Int,
+        to url: URL,
+        settings: [String: Any],
+        fileExtension: String
+    ) throws {
         guard sampleRate > 0, !samples.isEmpty else {
             throw AudioRenderError.emptyBookExport
         }
-        guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(sampleRate), channels: 1, interleaved: false),
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)) else {
-            throw AudioRenderError.invalidAudioFormat("Unable to build WAV format/buffer")
-        }
-        buffer.frameLength = AVAudioFrameCount(samples.count)
-        samples.withUnsafeBufferPointer { src in
-            if let dst = buffer.floatChannelData?[0], let base = src.baseAddress {
-                dst.update(from: base, count: samples.count)
-            }
+        let chunkFrames = min(samples.count, 65_536)
+        guard let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(sampleRate), channels: 1, interleaved: false),
+              let buffer = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(chunkFrames)) else {
+            throw AudioRenderError.invalidAudioFormat("Unable to build \(fileExtension.uppercased()) PCM format/buffer")
         }
         let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString).wav")
+        let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString).\(fileExtension)")
         defer { try? FileManager.default.removeItem(at: tmp) }
         do {
-            let file = try AVAudioFile(forWriting: tmp, settings: format.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
-            try file.write(from: buffer)
+            let file = try AVAudioFile(forWriting: tmp, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+            try samples.withUnsafeBufferPointer { src in
+                guard let base = src.baseAddress, let dst = buffer.floatChannelData?[0] else { return }
+                var offset = 0
+                while offset < samples.count {
+                    let count = min(chunkFrames, samples.count - offset)
+                    dst.update(from: base.advanced(by: offset), count: count)
+                    buffer.frameLength = AVAudioFrameCount(count)
+                    try file.write(from: buffer)
+                    offset += count
+                }
+            }
         }
         if FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
         }
         try FileManager.default.moveItem(at: tmp, to: url)
+    }
+
+    public static func writeWAV(samples: [Float], sampleRate: Int, to url: URL) throws {
+        guard sampleRate > 0, !samples.isEmpty else {
+            throw AudioRenderError.emptyBookExport
+        }
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(sampleRate), channels: 1, interleaved: false) else {
+            throw AudioRenderError.invalidAudioFormat("Unable to build WAV format")
+        }
+        try writeChunkedAudio(samples: samples, sampleRate: sampleRate, to: url, settings: format.settings, fileExtension: "wav")
     }
 
     public static func encodeWAVData(samples: [Float], sampleRate: Int) throws -> Data {
@@ -283,19 +304,6 @@ public enum PCMCodec: Sendable {
     }
 
     public static func writeM4A(samples: [Float], sampleRate: Int, to url: URL) throws {
-        guard sampleRate > 0, !samples.isEmpty else {
-            throw AudioRenderError.emptyBookExport
-        }
-        guard let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(sampleRate), channels: 1, interleaved: false),
-              let buffer = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(samples.count)) else {
-            throw AudioRenderError.invalidAudioFormat("Unable to build M4A PCM format/buffer")
-        }
-        buffer.frameLength = AVAudioFrameCount(samples.count)
-        samples.withUnsafeBufferPointer { src in
-            if let dst = buffer.floatChannelData?[0], let base = src.baseAddress {
-                dst.update(from: base, count: samples.count)
-            }
-        }
         let targetBitRate = sampleRate <= 24_000 ? 64_000 : 128_000
         let aacSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
@@ -303,18 +311,7 @@ public enum PCMCodec: Sendable {
             AVNumberOfChannelsKey: 1,
             AVEncoderBitRateKey: targetBitRate
         ]
-        let dir = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString).m4a")
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        do {
-            let file = try AVAudioFile(forWriting: tmp, settings: aacSettings, commonFormat: .pcmFormatFloat32, interleaved: false)
-            try file.write(from: buffer)
-        }
-        if FileManager.default.fileExists(atPath: url.path) {
-            try FileManager.default.removeItem(at: url)
-        }
-        try FileManager.default.moveItem(at: tmp, to: url)
+        try writeChunkedAudio(samples: samples, sampleRate: sampleRate, to: url, settings: aacSettings, fileExtension: "m4a")
     }
 
     public static func encodeM4AData(samples: [Float], sampleRate: Int) throws -> Data {

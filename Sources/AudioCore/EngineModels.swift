@@ -142,6 +142,8 @@ public struct VoiceTimbreAnchor: Codable, Equatable, Sendable {
     public let designPrompt: String
     public let auditionText: String
     public let sampleRate: Int
+    /// Older catalogs persisted only the sample rate.
+    public let durationSeconds: Double?
     public let createdAtISO8601: String
 
     public init(
@@ -153,6 +155,7 @@ public struct VoiceTimbreAnchor: Codable, Equatable, Sendable {
         designPrompt: String,
         auditionText: String,
         sampleRate: Int,
+        durationSeconds: Double? = nil,
         createdAtISO8601: String
     ) {
         self.anchorID = anchorID
@@ -163,6 +166,7 @@ public struct VoiceTimbreAnchor: Codable, Equatable, Sendable {
         self.designPrompt = designPrompt
         self.auditionText = auditionText
         self.sampleRate = sampleRate
+        self.durationSeconds = durationSeconds
         self.createdAtISO8601 = createdAtISO8601
     }
 
@@ -175,6 +179,7 @@ public struct VoiceTimbreAnchor: Codable, Equatable, Sendable {
         case designPrompt = "design_prompt"
         case auditionText = "audition_text"
         case sampleRate = "sample_rate"
+        case durationSeconds = "duration_seconds"
         case createdAtISO8601 = "created_at"
     }
 }

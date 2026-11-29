@@ -187,20 +187,8 @@ extension SonookEngine {
         }
         let finished = jobStatus == .completed || jobStatus == .needsReview
         guard finished && verification.exportReady else {
-            func quoted(_ value: String) -> String {
-                "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-            }
-            let workspace = "--workspace \(quoted(workspaceRoot.path))"
-            let selection = chapterSpec.map { " --chapters \(quoted($0))" } ?? ""
-            let scope = "--project \(id)\(selection) \(workspace)"
-            var guidance: [String] = []
-            if !finished {
-                guidance += ["sonook job status \(jobID) \(workspace)", "sonook job resume \(jobID) \(workspace)"]
-            }
-            if !verification.exportReady {
-                guidance += ["sonook review list \(scope)", "sonook review retry \(scope)",
-                             "sonook review approve-all \(scope) --note '<review note>'"]
-            }
+            let guidance = buildRecoveryGuidance(projectID: id, jobID: jobID, chapterSpec: chapterSpec,
+                                                 finished: finished, exportReady: verification.exportReady)
             return report(status: finished ? .needsReview : jobStatus, blocking: verification.blockingSegmentIDs, guidance: guidance)
         }
 
@@ -220,6 +208,63 @@ extension SonookEngine {
         ) : nil
         emit(.init(stage: .exporting, message: "已完成导出"))
         return report(status: .completed, export: exported, publication: publication)
+    }
+
+    public func resumeBuild(
+        projectID: String, jobID: String, format: ExportFormat = .m4a, chapterSpec: String? = nil,
+        onEvent: (@Sendable (BuildProgressEvent) -> Void)? = nil
+    ) async throws -> AudiobookBuildReport {
+        try Task.checkCancellation()
+        guard try await store.project(id: projectID) != nil else { throw EngineSDKError.projectNotFound(projectID) }
+        guard let snapshot = try await jobSnapshot(jobID: jobID) else { throw EngineSDKError.jobNotFound(jobID) }
+        guard snapshot.job.projectID == projectID else {
+            throw EngineSDKError.invalidInput("Job '\(jobID)' does not belong to project '\(projectID)'")
+        }
+        let generation = try await withTaskCancellationHandler {
+            try await resumeJob(jobID: jobID, progress: nil, onEvent: onEvent)
+        } onCancel: {
+            Task { _ = try? await self.cancelJob(jobID: jobID) }
+        }
+        try Task.checkCancellation()
+        let status = generation.cancelled ? JobStatus.cancelled : generation.finalStatus
+        let finished = status == .completed || status == .needsReview
+        let verification = try await verifyProject(projectID: projectID, chapterSpec: chapterSpec)
+        try Task.checkCancellation()
+        let characterCount = try await store.loadCatalog(projectID: projectID)?.cards.count
+        let export: BookExportReport?
+        if finished && verification.exportReady {
+            onEvent?(.init(stage: .exporting, message: "正在导出 \(format.rawValue.uppercased())"))
+            try Task.checkCancellation()
+            export = try await exportBook(projectID: projectID, format: format, chapterSpec: chapterSpec)
+        } else {
+            export = nil
+        }
+        let guidance = buildRecoveryGuidance(projectID: projectID, jobID: jobID, chapterSpec: chapterSpec,
+                                             finished: finished, exportReady: verification.exportReady)
+        return AudiobookBuildReport(projectID: projectID, jobID: jobID,
+            status: finished ? (export == nil ? .needsReview : .completed) : status,
+            blockingSegmentIDs: verification.blockingSegmentIDs, guidance: guidance, export: export, publication: nil,
+            outputDirectory: export.map { URL(fileURLWithPath: $0.outputPath).deletingLastPathComponent().path },
+            charactersPath: nil, verifyReportPath: nil, chapterCount: verification.chapters.count, characterCount: characterCount)
+    }
+
+    private func buildRecoveryGuidance(projectID: String, jobID: String, chapterSpec: String?, finished: Bool,
+                                       exportReady: Bool) -> [String] {
+        func quoted(_ value: String) -> String {
+            "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
+        let workspace = "--workspace \(quoted(workspaceRoot.path))"
+        let selection = chapterSpec.map { " --chapters \(quoted($0))" } ?? ""
+        let scope = "--project \(quoted(projectID))\(selection) \(workspace)"
+        var guidance: [String] = []
+        if !finished {
+            guidance += ["sonook job status \(quoted(jobID)) \(workspace)", "sonook job resume \(quoted(jobID)) \(workspace)"]
+        }
+        if !exportReady {
+            guidance += ["sonook review list \(scope)", "sonook review retry \(scope)",
+                         "sonook review approve-all \(scope) --note '<review note>'"]
+        }
+        return guidance
     }
 
     func runBuildJob(_ job: JobRecord, onJobCreated: (@Sendable (String, String) -> Void)?,
