@@ -17,15 +17,17 @@ public actor MLXVoxCPM2Provider: TTSProvider {
         "voice_design_prompt": .anyValue,
         "control_instruction": .anyValue,
         "ref_audio_path": .anyValue,
+        "ref_text": .anyValue,
+        "cfg_value": .anyValue,
         "max_tokens": .anyValue,
         "temperature": .anyValue,
         "seed": .anyValue
     ])
 
-    private var model: VoxCPM2Model?
+    private var model: SonookVoxCPM2Model?
     private var stagingDir: URL?
     private var lastLoadDurationMs: Double?
-    private var cachedRefAudio: [String: MaterializedArray] = [:]
+    private var cachedEncodedRef: [String: SonookVoxCPM2EncodedReference] = [:]
 
     public init(modelDirectory: URL, modelID: String? = nil, modelRevision: String = "local") {
         let resolved = modelDirectory.resolvingSymlinksInPath()
@@ -49,7 +51,7 @@ public actor MLXVoxCPM2Provider: TTSProvider {
         let stage = try StagingDirectoryHelper.createSymlinkStage(from: modelDirectory, prefix: "sonook-voxcpm2-stage")
         stagingDir = stage
         do {
-            model = try await VoxCPM2Model.fromModelDirectory(stage, hfToken: nil)
+            model = try await SonookVoxCPM2Model.fromModelDirectory(stage)
         } catch {
             try? FileManager.default.removeItem(at: stage)
             stagingDir = nil
@@ -59,7 +61,7 @@ public actor MLXVoxCPM2Provider: TTSProvider {
     }
 
     public func unload() async {
-        cachedRefAudio.removeAll()
+        cachedEncodedRef.removeAll()
         model = nil
         if let stage = stagingDir {
             try? FileManager.default.removeItem(at: stage)
@@ -79,46 +81,59 @@ public actor MLXVoxCPM2Provider: TTSProvider {
         }
         let maxTokens = parameters["max_tokens"].flatMap(Int.init) ?? max(220, text.count * 6)
         let temperature = parameters["temperature"].flatMap(Float.init) ?? 1.0
+        let cfgValue = parameters["cfg_value"].flatMap(Float.init)
 
-        var refAudio: MaterializedArray?
+        var encodedRef: SonookVoxCPM2EncodedReference?
         if let refPath = parameters["ref_audio_path"], !refPath.isEmpty {
-            if let cached = cachedRefAudio[refPath] {
-                refAudio = cached
+            if let cached = cachedEncodedRef[refPath] {
+                encodedRef = cached
             } else {
                 let (_, loaded) = try loadAudioArray(from: URL(fileURLWithPath: refPath), sampleRate: model.sampleRate)
-                cachedRefAudio[refPath] = loaded
-                refAudio = loaded
+                let encoded = try model.encodeReferenceAudio(loaded)
+                cachedEncodedRef[refPath] = encoded
+                encodedRef = encoded
             }
         }
 
-        // VoxCPM2 uses parenthesized prefix for both Voice Design and Controllable Cloning:
-        // "(voice or control instruction)Target text"
+        let trimmedRefText = parameters["ref_text"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasRefText = (trimmedRefText != nil && !trimmedRefText!.isEmpty)
+        let trimmedControl = parameters["control_instruction"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasControl = (trimmedControl != nil && !trimmedControl!.isEmpty)
+
+        // VoxCPM2 mode selection per OpenBMB specification:
+        // 1. Ultimate Cloning (`ref_continuation`): refAudio + refText, NO parenthesized control prefix.
+        // 2. Controllable Cloning (`reference`): refAudio + `(control_instruction)Target text` (refText omitted so
+        //    the parenthesized control tag sits at sequence start rather than mid-continuation).
+        // 3. Voice Design / Zero-shot: no refAudio, optional `(voice_design_prompt)Target text`.
         let effectiveText: String
-        if refAudio != nil {
-            if let ctrl = parameters["control_instruction"]?.trimmingCharacters(in: .whitespacesAndNewlines), !ctrl.isEmpty {
+        let effectiveRefText: String?
+        if encodedRef != nil {
+            if hasControl, let ctrl = trimmedControl {
                 effectiveText = "(\(ctrl))\(text)"
+                effectiveRefText = nil
+            } else if hasRefText {
+                effectiveText = text
+                effectiveRefText = trimmedRefText
             } else {
                 effectiveText = text
+                effectiveRefText = nil
             }
         } else if let design = parameters["voice_design_prompt"]?.trimmingCharacters(in: .whitespacesAndNewlines), !design.isEmpty {
             effectiveText = "(\(design))\(text)"
+            effectiveRefText = nil
         } else {
             effectiveText = text
+            effectiveRefText = nil
         }
-
-        let genParams = MLXAudioCore.GenerateParameters(
-            maxTokens: maxTokens,
-            temperature: temperature
-        )
 
         let t0 = Date()
         let audio = try await model.generate(
             text: effectiveText,
-            voice: nil,
-            refAudio: refAudio,
-            refText: nil,
-            language: nil,
-            generationParameters: genParams
+            encodedReference: encodedRef,
+            refText: effectiveRefText,
+            maxTokens: maxTokens,
+            temperature: temperature,
+            cfgValue: cfgValue
         )
         let elapsedMs = Date().timeIntervalSince(t0) * 1000.0
         let samples = audio.asArray(Float.self)

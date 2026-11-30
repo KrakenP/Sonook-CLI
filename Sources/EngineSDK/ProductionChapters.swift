@@ -92,7 +92,8 @@ extension SonookEngine {
             prior = number
             return ChapterRecord(projectID: projectID, chapterID: chapter.chapterID, chapterNumber: number, title: chapter.title,
                                  sourceDocumentRevision: chapter.sourceDocumentRevision, sourceSpan: chapter.sourceSpan,
-                                 originPath: chapter.originPath, originAnchor: chapter.originAnchor)
+                                 originPath: chapter.originPath, originAnchor: chapter.originAnchor,
+                                 volumeNumber: chapter.volumeNumber, volumeTitle: chapter.volumeTitle)
         }
     }
 

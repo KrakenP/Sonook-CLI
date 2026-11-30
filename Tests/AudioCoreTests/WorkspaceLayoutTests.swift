@@ -112,4 +112,43 @@ struct WorkspaceLayoutTests {
         )
         #expect(reportURL.path == "/tmp/sonook-ws/outputs/山海听澜__proj_abc12345/reports/verify_ch001-002.json")
     }
+
+    @Test("Sidecar per-chapter and per-volume paths support both volume-grouped and flat layouts")
+    func sidecarVolumeAndFlatChapterPaths() throws {
+        let dir = URL(fileURLWithPath: "/tmp/青灯补卷_sonook", isDirectory: true)
+        let span = try SourceSpan(start: 0, endExclusive: 12)
+        let volChapter = ChapterRecord(
+            projectID: "p",
+            chapterID: "ch_002",
+            chapterNumber: 2,
+            title: "第二章 朱砂死印",
+            sourceDocumentRevision: "rev",
+            sourceSpan: span,
+            volumeNumber: 1,
+            volumeTitle: "第一卷：临溪夜雨"
+        )
+        let flatChapter = ChapterRecord(
+            projectID: "p",
+            chapterID: "ch_002",
+            chapterNumber: 2,
+            title: "第二章 朱砂死印",
+            sourceDocumentRevision: "rev",
+            sourceSpan: span
+        )
+
+        let groupedURL = SonookWorkspaceLayout.sidecarChapterOutputURL(
+            in: dir, chapter: volChapter, hasVolumes: true, audioMode: .dry, format: .m4a
+        )
+        #expect(groupedURL.path == "/tmp/青灯补卷_sonook/01_第一卷_临溪夜雨/002_第二章_朱砂死印.m4a")
+
+        let flatURL = SonookWorkspaceLayout.sidecarChapterOutputURL(
+            in: dir, chapter: flatChapter, hasVolumes: false, audioMode: .dry, format: .m4a
+        )
+        #expect(flatURL.path == "/tmp/青灯补卷_sonook/002_第二章_朱砂死印.m4a")
+
+        let mergedVolURL = SonookWorkspaceLayout.sidecarVolumeOutputURL(
+            in: dir, volumeNumber: 2, volumeTitle: "第二卷：沧水走蛟", audioMode: .dry, format: .m4a
+        )
+        #expect(mergedVolURL.path == "/tmp/青灯补卷_sonook/02_第二卷_沧水走蛟.m4a")
+    }
 }

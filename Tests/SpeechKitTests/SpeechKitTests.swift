@@ -389,34 +389,94 @@ struct SpeechKitTests {
         #expect(result.audit.verdictLabel == "passed")
     }
 
-    @Test("VoxCPM2 narrator always pins calm control instruction and QA flags >3.5st narrator pitch drift")
+    @Test("VoxCPM2 narrator uses Ultimate Cloning (ref_text + low temperature + no control_instruction) and QA flags >3.5st narrator pitch drift")
     func narratorControlLockAndPitchDriftGuard() throws {
-        let narrator = CharacterVoiceCard(
+        #expect(SpeechRequestBuilder.narratorAuditionText.count >= 45)
+
+        let narratorWithAnchor = CharacterVoiceCard(
             characterID: "char_narrator",
             canonicalName: "旁白",
-            voiceDesignPrompt: "旁白"
+            voiceDesignPrompt: "旁白",
+            timbreAnchor: VoiceTimbreAnchor(
+                anchorID: "anc_narrator_v1",
+                assetID: "ast_narrator",
+                fileSHA256: "sha_narrator",
+                generatorProviderID: "qwen3-tts-voice-design",
+                generatorModelID: "qwen3-vd",
+                designPrompt: SpeechRequestBuilder.narratorCalmPrompt,
+                auditionText: SpeechRequestBuilder.narratorAuditionText,
+                sampleRate: 24_000,
+                createdAtISO8601: "2026-11-30T00:00:00Z"
+            )
         )
-        let passage = "林清着急地走进了车站。"
+        let passage = "临溪城隍爷亲手用朱笔划掉的族谱！"
         let seg = ScriptSegment(
-            segmentID: "ch_005_seg_0010",
-            chapterID: "ch_005",
+            segmentID: "ch_002_seg_0004",
+            chapterID: "ch_002",
             sourceDocumentRevision: "rev_1",
             sourceSpan: try SourceSpan(start: 0, endExclusive: passage.utf8.count),
             sourceText: passage,
             spokenText: passage,
             speakerID: "char_narrator",
             voiceProfileRevision: "char_narrator_rev_1",
+            direction: SegmentDirection(emotion: "shocked", styleInstruction: "震惊高喊"),
             scriptRevision: 1
         )
         let req = try SpeechRequestBuilder.buildSegmentSynthesisRequest(
             segment: seg,
-            card: narrator,
-            chapterNumber: 5,
+            card: narratorWithAnchor,
+            chapterNumber: 2,
             providerID: "voxcpm2-mlx",
             verifiedAnchorPath: "/tmp/narrator_anchor.wav",
             seed: 42
         )
-        #expect(req.parameters["control_instruction"] == SpeechRequestBuilder.narratorCalmControlInstruction)
+        // Ultimate Cloning: ref_text bound, low narrator temperature, NO control_instruction bracket prefix!
+        #expect(req.parameters["ref_audio_path"] == "/tmp/narrator_anchor.wav")
+        #expect(req.parameters["ref_text"] == SpeechRequestBuilder.narratorAuditionText)
+        #expect(req.parameters["temperature"] == SpeechRequestBuilder.voxcpm2NarratorTemperature)
+        #expect(req.parameters["control_instruction"] == nil)
+
+        // Fallback when anchor lacks auditionText: still provides safe narratorCalmControlInstruction
+        let narratorNoRefText = CharacterVoiceCard(
+            characterID: "char_narrator",
+            canonicalName: "旁白",
+            voiceDesignPrompt: "旁白"
+        )
+        let fallbackReq = try SpeechRequestBuilder.buildSegmentSynthesisRequest(
+            segment: seg,
+            card: narratorNoRefText,
+            chapterNumber: 2,
+            providerID: "voxcpm2-mlx",
+            verifiedAnchorPath: "/tmp/narrator_anchor.wav",
+            seed: 42
+        )
+        #expect(fallbackReq.parameters["ref_text"] == nil)
+        #expect(fallbackReq.parameters["temperature"] == SpeechRequestBuilder.voxcpm2NarratorTemperature)
+        #expect(fallbackReq.parameters["control_instruction"] == SpeechRequestBuilder.narratorCalmControlInstruction)
+
+        // Dialogue uses higher dialogue temperature and retains control_instruction
+        let dialogueCard = try #require(sampleCatalog().resolveCharacter(namedOrAliased: "char_001"))
+        let dlgReq = try SpeechRequestBuilder.buildSegmentSynthesisRequest(
+            segment: ScriptSegment(
+                segmentID: "ch_002_seg_0020",
+                chapterID: "ch_002",
+                sourceDocumentRevision: "rev_1",
+                sourceSpan: try SourceSpan(start: 0, endExclusive: 12),
+                sourceText: "“我们走吧。”",
+                spokenText: "我们走吧。",
+                speakerID: "char_001",
+                voiceProfileRevision: "char_001_rev_1",
+                direction: SegmentDirection(emotion: "calm", styleInstruction: "轻声提醒"),
+                scriptRevision: 1
+            ),
+            card: dialogueCard,
+            chapterNumber: 1,
+            providerID: "voxcpm2-mlx",
+            verifiedAnchorPath: "/tmp/hero.wav",
+            seed: 42
+        )
+        #expect(dlgReq.parameters["temperature"] == SpeechRequestBuilder.voxcpm2DialogueTemperature)
+        #expect(dlgReq.parameters["control_instruction"] == "轻声提醒")
 
         let goodSamples = (0..<24_000).map { Float(sin(2.0 * .pi * 100.0 * Double($0) / 24_000.0) * 0.2) }
         let integrity = AudioIntegrityChecker.analyze(pcmSamples: goodSamples, sampleRate: 24_000)

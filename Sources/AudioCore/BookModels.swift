@@ -85,6 +85,8 @@ public struct ChapterRecord: Codable, Equatable, Sendable {
     public let sourceSpan: SourceSpan
     public let originPath: String?
     public let originAnchor: String?
+    public let volumeNumber: Int?
+    public let volumeTitle: String?
 
     public init(
         projectID: String,
@@ -94,7 +96,9 @@ public struct ChapterRecord: Codable, Equatable, Sendable {
         sourceDocumentRevision: String,
         sourceSpan: SourceSpan,
         originPath: String? = nil,
-        originAnchor: String? = nil
+        originAnchor: String? = nil,
+        volumeNumber: Int? = nil,
+        volumeTitle: String? = nil
     ) {
         self.projectID = projectID
         self.chapterID = chapterID
@@ -104,6 +108,8 @@ public struct ChapterRecord: Codable, Equatable, Sendable {
         self.sourceSpan = sourceSpan
         self.originPath = originPath
         self.originAnchor = originAnchor
+        self.volumeNumber = volumeNumber
+        self.volumeTitle = volumeTitle
     }
 
     enum CodingKeys: String, CodingKey {
@@ -116,6 +122,8 @@ public struct ChapterRecord: Codable, Equatable, Sendable {
         case sourceSpan = "source_span"
         case originPath = "origin_path"
         case originAnchor = "origin_anchor"
+        case volumeNumber = "volume_number"
+        case volumeTitle = "volume_title"
     }
 }
 

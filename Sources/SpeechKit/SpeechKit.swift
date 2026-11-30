@@ -44,6 +44,14 @@ public enum SpeechRequestBuilder: Sendable {
     public static let nonVerbalPauseProviderID = "sonook.pause-synth"
     public static let narratorCalmPrompt = "标准普通话中年男性有声书旁白，声音温厚克制，语速均匀平稳，呼吸自然，不做戏剧化夸张起伏。"
     public static let narratorCalmControlInstruction = "低沉温厚、平稳克制的成年男声旁白，语速均匀稳定，不做夸张起伏。"
+    /// VoxCPM2 uses a Continuous Flow Matching (CFM) DiT decoder whose ODE solver expects standard
+    /// unit-variance Gaussian noise (`temperature = 1.0`). Timbre/cadence lock comes from Ultimate Cloning
+    /// (`ref_audio_path` + `ref_text` continuation) and classifier-free guidance (`cfg_value`), while
+    /// scaling `temperature` too low (< 0.7) collapses CFM trajectories into silence or non-stopping loops.
+    public static let voxcpm2NarratorTemperature = "1.0"
+    public static let voxcpm2DialogueTemperature = "1.0"
+    public static let voxcpm2NarratorCFGValue = "2.2"
+    public static let voxcpm2DialogueCFGValue = "2.0"
 
     /// Returns true when a segment contains only punctuation, symbols, or whitespace (e.g. `"……"` or `"***"`),
     /// representing a non-verbal scene-break pause rather than spoken words.
@@ -58,7 +66,7 @@ public enum SpeechRequestBuilder: Sendable {
         return Array(repeating: 0.0, count: count)
     }
 
-    public static let narratorAuditionText = "窗外微风拂过树梢，山间石桌上仍摆着半局残棋，一切显得安静而从容。"
+    public static let narratorAuditionText = "深秋的微风拂过青石小巷，旧铺门前那盏菜油灯正稳稳亮着，案头摆着半卷泛黄的残书，一切显得安静而从容。"
     public static let characterAuditionText = "今天天气不错，大家先把事情商量清楚，等会儿再一起出发也来得及。"
 
     public static func normalizedDesignPrompt(for card: CharacterVoiceCard) -> String {
@@ -112,12 +120,19 @@ public enum SpeechRequestBuilder: Sendable {
                 throw SpeechKitError.missingTimbreAnchor(characterID: card.characterID, canonicalName: card.canonicalName)
             }
             params["ref_audio_path"] = anchorPath
+            let refText = card.timbreAnchor?.auditionText.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !refText.isEmpty {
+                params["ref_text"] = refText
+            }
+            params["temperature"] = isNarrator ? voxcpm2NarratorTemperature : voxcpm2DialogueTemperature
+            params["cfg_value"] = isNarrator ? voxcpm2NarratorCFGValue : voxcpm2DialogueCFGValue
             if !isNarrator {
                 let control = card.effectiveControlInstruction(forChapter: chapterNumber, direction: segment.direction)
                 if !control.isEmpty {
                     params["control_instruction"] = control
                 }
-            } else {
+            } else if refText.isEmpty {
+                // Only fall back to control_instruction when Ultimate Cloning (`ref_text`) is unavailable.
                 let stageBaseline = card.activeDeliveryStage(forChapter: chapterNumber)?
                     .deliveryBaseline.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 params["control_instruction"] = stageBaseline.isEmpty ? narratorCalmControlInstruction : stageBaseline

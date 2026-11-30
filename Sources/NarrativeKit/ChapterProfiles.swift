@@ -89,9 +89,14 @@ struct ChapterProfiles: Decodable {
             if let speaker = profile.suggestedSpeaker, ["Uncle_Fu","Dylan","Eric","Vivian","Serena"].contains(speaker) {
                 bindings[provider] = ProviderVoiceBinding(providerID: provider, speakerID: speaker, baseInstruction: profile.baseInstruction ?? "")
             }
-            let aliases = (profile.aliases ?? []).filter {
-                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && catalog.resolveCharacter(namedOrAliased: $0)?.characterID != "char_narrator"
-            }
+            let rawAliases = profile.aliases ?? []
+            let aliases = Self.sanitizeAliases(
+                rawAliases,
+                canonicalName: name,
+                personaSummary: profile.personaSummary ?? "",
+                matchedCharacterID: matched?.characterID,
+                catalog: catalog
+            )
             let card = CharacterVoiceCard(characterID: matched?.characterID ?? String(format: "char_%03ld", nextID),
                                           canonicalName: name, aliases: aliases,
                                           gender: profile.gender ?? "", ageBand: profile.ageBand ?? "",
@@ -137,6 +142,80 @@ struct ChapterProfiles: Decodable {
         return proposals
     }
 
+    /// Cleans 9B-extracted aliases and guards against cross-character or cross-species conflation
+    /// (e.g., merging a cat character with a snake mentioned in its dialogue, or pairing 青面鬼差 with 白面鬼差).
+    static func sanitizeAliases(
+        _ rawAliases: [String],
+        canonicalName: String,
+        personaSummary: String,
+        matchedCharacterID: String?,
+        catalog: CharacterVoiceCatalog
+    ) -> [String] {
+        let speciesGroups: [[String]] = [
+            ["猫", "狸猫", "花猫", "老猫", "野猫", "猫爷"],
+            ["蛇", "长虫", "小青蛇", "青蛇", "蛟", "蟒"],
+            ["狗", "犬", "黄狗", "黑狗", "狼"],
+            ["鸟", "鸦", "雀", "鹰", "鹤", "鹦鹉"],
+            ["狐", "狐狸"],
+            ["马", "骡", "驴"]
+        ]
+        let pairedColorMarkers = ["青面", "白面", "黑面", "红面", "金面", "银面"]
+
+        let cardContext = canonicalName + " " + personaSummary
+        let cardSpecies = Set(speciesGroups.indices.filter { idx in
+            speciesGroups[idx].contains { cardContext.contains($0) }
+        })
+        let canonicalColors = Set(pairedColorMarkers.filter { canonicalName.contains($0) })
+
+        var cleaned: [String] = []
+        var seen = Set<String>([canonicalName])
+
+        for raw in rawAliases {
+            var alias = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !alias.isEmpty else { continue }
+            // Drop compound aliases joined with enumeration punctuation (typically LLM conflation artifacts).
+            if alias.contains("、") || alias.contains("，") || alias.contains(",") || alias.contains("/") || alias.contains("；") {
+                continue
+            }
+            // Strip parenthetical LLM annotations like "（自称）" or "（内心独白）".
+            alias = alias.replacingOccurrences(of: #"[（(][^）)]*[）)]$"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !alias.isEmpty, alias.count <= 12, !seen.contains(alias) else { continue }
+
+            // Never absorb narrator or an alias already owned by another distinct character.
+            if let owner = catalog.resolveCharacter(namedOrAliased: alias) {
+                if owner.characterID == "char_narrator" { continue }
+                if let matchedCharacterID, owner.characterID != matchedCharacterID { continue }
+            }
+
+            // Guard against cross-species conflation (e.g., a cat card absorbing "小长虫" / "小青蛇").
+            if !cardSpecies.isEmpty {
+                let aliasSpecies = Set(speciesGroups.indices.filter { idx in
+                    speciesGroups[idx].contains { alias.contains($0) }
+                })
+                if !aliasSpecies.isEmpty && aliasSpecies.isDisjoint(with: cardSpecies) {
+                    continue
+                }
+            }
+
+            // Guard against paired appearance/color conflation (e.g., 青面鬼差 absorbing 白面鬼差/白面).
+            if !canonicalColors.isEmpty {
+                let aliasColors = Set(pairedColorMarkers.filter { alias.contains($0) })
+                if !aliasColors.isEmpty && aliasColors.isDisjoint(with: canonicalColors) {
+                    continue
+                }
+                let canonicalColorRoots = Set(canonicalColors.map { String($0.prefix(1)) })
+                if alias.count == 2, alias.hasSuffix("面"), !canonicalColorRoots.contains(String(alias.prefix(1))) {
+                    continue
+                }
+            }
+
+            seen.insert(alias)
+            cleaned.append(alias)
+        }
+        return cleaned
+    }
+
     func memory(catalog: CharacterVoiceCatalog, chapterID: String, chapter: Int, text: String, sourceRevision: String,
                 attributions: [NarrativeUnitAttribution], history: ChapterMemoryTracker) -> ChapterMemoryRecord {
         var seen = Set<String>()
@@ -179,8 +258,8 @@ struct ChapterProfiles: Decodable {
 
             角色去重与建档硬规则：
             1. 严禁凭空编造原文未出现的姓名！如果某人物在原文中只有身份/泛称（如「另一个同事」「店小二」「老者」），直接以原文中明确出现的称谓作 canonical_name。
-            2. 如果同一人物在前半段以泛称出现、后文揭晓了真名或外号，必须合并为同一个角色，以真名作 canonical_name，泛称与外号写入 aliases，严禁拆成两个重复角色。
-            3. 只有确实出场或说话的人物才建档；不要为泛称群像（如「一群人」「同事们」）单独建档；不要把普通动词短语或游戏术语误当人名别名。
+            2. 只有原文明确指代**同一个个体**时（前半段以泛称出现、后文揭晓真名或外号），才合并为同一个角色（以真名作 canonical_name，泛称与外号写入 aliases）；**严禁把同场出现或对话中提及的不同配角、搭档、主仆、对手或不同物种的生灵（例如猫与蛇/小长虫、青面鬼差与白面鬼差）错合并进同一个角色的 aliases**！无法百分之百确认是同一人时，宁可分卡建档，绝不张冠李戴。
+            3. 只有确实出场或说话的人物才建档；不要为泛称群像（如「一群人」「同事们」）单独建档；不要把普通动词短语、长句描写或游戏术语误当人名别名；`aliases` 数组中每项只能是一个独立短称谓，严禁用顿号 `、` 拼接多个称谓，也不要附带「（自称）」「（内心独白）」等注释。
             4. 已有角色再次出现时沿用相同 canonical_name 并补充新别名。
             5. 只有本章原文明确证明某角色发生**持续性**的年龄、身份、境遇或长期心境基调转变时，才在 delivery_stage_changes 输出新阶段（字段严格为 character_name / stage_label / delivery_baseline / reason / evidence_excerpt，其中 evidence_excerpt 必须是本章原文逐字引文）；单句情绪起伏留给片段级 style_instruction，没有长期转变请输出空数组 `[]`。
 

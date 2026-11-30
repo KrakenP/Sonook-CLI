@@ -83,3 +83,88 @@ func importBook(_ bytes: Data, name: String = "渡口.txt", encoding: ExplicitTe
     let fallback = try importBook(Data("第一章 船\n水\n第二章 灯".utf8), name: "篇.markdown")
     #expect(fallback.chapters.map(\.chapterNumber) == [1,2])
 }
+
+@Test func markdownWithVolumesParsesVolumeMetadataWithoutShiftingChapters() throws {
+    let md = """
+    # 《青灯补卷》全本
+
+    > 六卷共六十六章 · 定稿
+
+    ---
+
+    ## 第一卷：临溪夜雨
+
+    ### 第一章 南巷旧铺
+
+    深秋的雨一直下。
+
+    ### 第二章 朱砂死印
+
+    油灯的火苗轻轻晃了一下。
+
+    ## 第二卷：沧水走蛟
+
+    ### 第十五章 沧水渡口
+
+    江面起雾了。
+    """
+    let book = try importBook(Data(md.utf8), name: "青灯补卷_全本.md")
+    #expect(book.chapters.count == 3)
+    #expect(book.chapters.map(\.chapterID) == ["ch_001", "ch_002", "ch_003"])
+    #expect(book.chapters.map(\.chapterNumber) == [1, 2, 3])
+    #expect(book.chapters.map(\.title) == ["第一章 南巷旧铺", "第二章 朱砂死印", "第十五章 沧水渡口"])
+    #expect(book.chapters.map(\.volumeNumber) == [1, 1, 2])
+    #expect(book.chapters.map(\.volumeTitle) == ["第一卷：临溪夜雨", "第一卷：临溪夜雨", "第二卷：沧水走蛟"])
+
+    // Chapter 2 must NOT swallow Volume 2's heading into its tail!
+    let ch2Slice = try book.chapters[1].sourceSpan.slice(in: book.normalizedText)
+    #expect(ch2Slice.contains("油灯的火苗轻轻晃了一下。"))
+    #expect(!ch2Slice.contains("第二卷"))
+}
+
+@Test func plainTextWithVolumesAndWithoutVolumesSplitCleanly() throws {
+    let withVolumes = """
+    第一卷 临溪夜雨
+
+    第一章 南巷旧铺
+    旧铺里亮着一盏灯。
+
+    第二章 朱砂死印
+    铜尺落案。
+
+    卷二：沧水走蛟
+
+    第三章 沧水渡口
+    渡口起雾。
+    """
+    let volBook = try importBook(Data(withVolumes.utf8), name: "有卷.txt")
+    #expect(volBook.chapters.count == 3)
+    #expect(volBook.chapters.map(\.chapterNumber) == [1, 2, 3])
+    #expect(volBook.chapters.map(\.title) == ["第一章 南巷旧铺", "第二章 朱砂死印", "第三章 沧水渡口"])
+    #expect(volBook.chapters.map(\.volumeNumber) == [1, 1, 2])
+    #expect(volBook.chapters.map(\.volumeTitle) == ["第一卷 临溪夜雨", "第一卷 临溪夜雨", "卷二：沧水走蛟"])
+
+    let withoutVolumes = """
+    第一章 南巷旧铺
+    旧铺里亮着一盏灯。
+
+    第二章 朱砂死印
+    铜尺落案。
+    """
+    let flatBook = try importBook(Data(withoutVolumes.utf8), name: "无卷.txt")
+    #expect(flatBook.chapters.count == 2)
+    #expect(flatBook.chapters.map(\.chapterNumber) == [1, 2])
+    #expect(flatBook.chapters.allSatisfy { $0.volumeNumber == nil && $0.volumeTitle == nil })
+
+    let bookTitlePrefixedVol = """
+    # 《青灯补卷》第一卷：临溪夜雨
+
+    ## 第一章 南巷旧铺
+    细雨绵绵。
+    """
+    let prefixedBook = try importBook(Data(bookTitlePrefixedVol.utf8), name: "卷头带书名.md")
+    #expect(prefixedBook.chapters.count == 1)
+    #expect(prefixedBook.chapters[0].chapterNumber == 1)
+    #expect(prefixedBook.chapters[0].volumeNumber == 1)
+    #expect(prefixedBook.chapters[0].volumeTitle == "第一卷：临溪夜雨")
+}

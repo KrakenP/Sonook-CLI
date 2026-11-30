@@ -150,13 +150,13 @@ public struct CharacterVoiceCard: Codable, Equatable, Sendable {
         modelID: String,
         modelRevision: String
     ) -> String {
-        let anchorKey = timbreAnchor.map { "\($0.anchorID):\($0.fileSHA256)" } ?? "design:\(voiceDesignPrompt)"
+        let anchorKey = timbreAnchor.map { "\($0.anchorID):\($0.fileSHA256):\($0.auditionText)" } ?? "design:\(voiceDesignPrompt)"
         let stage = activeDeliveryStage(forChapter: chapterIndex)
         let stageRate = stage?.speakingRate.map { String($0) } ?? ""
         let stageKey = stage.map { "\($0.stageID):r\($0.revision):\($0.deliveryBaseline):\(stageRate)" } ?? "base"
         let dirRate = direction.rate.map { String($0) } ?? ""
         let dirKey = "\(direction.emotion ?? "")|\(dirRate)|\(direction.styleInstruction ?? "")"
-        let payload = "synth_v1|\(characterID)|\(anchorKey)|\(stageKey)|\(dirKey)|\(providerID)|\(modelID)|\(modelRevision)|\(spokenText)"
+        let payload = "synth_v2|\(characterID)|\(anchorKey)|\(stageKey)|\(dirKey)|\(providerID)|\(modelID)|\(modelRevision)|\(spokenText)"
         return sha256Digest(Data(payload.utf8))
     }
 

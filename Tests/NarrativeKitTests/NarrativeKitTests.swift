@@ -228,3 +228,44 @@ actor RetryingLLM: LLMProvider {
     #expect(await compactFallback.temperaturesSeen == ["0.0", "0.25", "0.35", "0.0", "0.2"])
     #expect(await compactFallback.repetitionPenaltiesSeen == [nil, "1.15", "1.2", nil, "1.12"])
 }
+
+@Test func aliasSanitizerPreventsSpeciesAndPairedCharacterConflation() async throws {
+    let fake = RecordingLLM(
+        """
+        {
+          "coreference_notes": "测试别名边界",
+          "characters": [
+            {
+              "canonical_name": "阿炭",
+              "aliases": ["三花老猫", "猫爷（自称）", "小长虫", "小青蛇", "三花老猫、小长虫"],
+              "persona_summary": "开了灵智的三花老猫",
+              "voice_design_prompt": "慵懒中带傲气的男声"
+            },
+            {
+              "canonical_name": "青面鬼差",
+              "aliases": ["铁链鬼差", "白面鬼差", "白面"],
+              "persona_summary": "手持铁链的青面鬼差",
+              "voice_design_prompt": "低沉阴冷男声"
+            }
+          ]
+        }
+        """,
+        attribution: #"{"attributions":[{"index":0,"speaker":"阿炭","confidence":0.95,"evidence":"猫说话"}]}"#
+    )
+    let units = [NarrativeUnitInput(index: 0, segmentID: "s0", sourceText: "“外头那条小长虫又来了。”", spokenText: "外头那条小长虫又来了。", isQuotedDialogue: true)]
+    let out = try await NarrativeAnalyzer.analyzeChapter(
+        projectID: "p_alias", chapterNumber: 1, chapterText: "三花老猫阿炭道：“外头那条小长虫又来了。”",
+        units: units, existingCatalog: nil, llmProvider: fake, seed: 42
+    )
+    let cat = try #require(out.catalog.resolveCharacter(namedOrAliased: "阿炭"))
+    #expect(cat.aliases.contains("三花老猫"))
+    #expect(cat.aliases.contains("猫爷"))
+    #expect(!cat.aliases.contains("小长虫"))
+    #expect(!cat.aliases.contains("小青蛇"))
+    #expect(!cat.aliases.contains("三花老猫、小长虫"))
+
+    let bailiff = try #require(out.catalog.resolveCharacter(namedOrAliased: "青面鬼差"))
+    #expect(bailiff.aliases.contains("铁链鬼差"))
+    #expect(!bailiff.aliases.contains("白面鬼差"))
+    #expect(!bailiff.aliases.contains("白面"))
+}

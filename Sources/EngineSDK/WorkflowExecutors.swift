@@ -1,6 +1,7 @@
 import AudioCore
 import Foundation
 import ModelRuntime
+import SpeechKit
 import StorageKit
 import WorkflowKit
 
@@ -197,8 +198,6 @@ public actor FakeDemoNodeExecutor: NodeExecutorProtocol {
 // MARK: - Real Native Swift MLX Chapter DAG Executor
 
 public actor RealMLXChapterNodeExecutor: NodeExecutorProtocol {
-    private static let narratorCalmPrompt = "标准普通话中年男性有声书旁白，声音温厚克制，语速均匀平稳，呼吸自然，不做戏剧化夸张起伏。"
-
     private let store: any WorkspaceStoreProtocol
     private let runtime: ModelResourceManager
     private let ignoreStopHook: Bool
@@ -340,21 +339,7 @@ public actor RealMLXChapterNodeExecutor: NodeExecutorProtocol {
                 continue
             }
 
-            let isNarrator = (card.characterID == "char_narrator")
-            let auditionText = isNarrator
-                ? "窗外微风拂过树梢，山间石桌上仍摆着半局残棋，一切显得安静而从容。"
-                : "今天天气不错，大家先把事情商量清楚，等会儿再一起出发也来得及。"
-            let designPrompt = normalizedDesignPrompt(for: card)
-            let req = SpeechRequest(
-                text: auditionText,
-                parameters: [
-                    "voice_design_prompt": designPrompt,
-                    "language": "Chinese",
-                    "temperature": isNarrator ? "0.35" : "0.45",
-                    "top_p": "0.80",
-                    "seed": "42"
-                ]
-            )
+            let (req, auditionText, designPrompt) = SpeechRequestBuilder.buildAuditionRequest(for: card, seed: 42)
 
             stderrLog("[DAG][\(node.nodeID)] Auditioning \(card.characterID) (\(card.canonicalName)) via \(vdEntry.modelID)...")
             let audio = try await runtime.withTTSLease(entry: vdEntry, priority: node.priority) { provider in
@@ -413,32 +398,25 @@ public actor RealMLXChapterNodeExecutor: NodeExecutorProtocol {
         }
 
         let mainEntry = try await requireModel(id: cfg.mainTTSModelID, kind: .tts)
-        let isNarrator = (card.characterID == "char_narrator")
-
-        var params: [String: String] = ["seed": "42"]
+        var verifiedAnchorPath: String?
         if mainEntry.providerID == MLXVoxCPM2Provider.providerIdentifier {
             // Formal locked-voice path strictly validates the timbre anchor SHA-256 before synthesis (no silent fallback!).
             let (_, anchorURL) = try await ModelResourceManager.resolveVerifiedTimbreAnchorURL(for: card, artifactStore: store)
-            params["ref_audio_path"] = anchorURL.path
-            if !isNarrator {
-                let control = card.effectiveControlInstruction(forChapter: cfg.chapterNumber, direction: seg.direction)
-                if !control.isEmpty {
-                    params["control_instruction"] = control
-                }
-            } else if let stage = card.activeDeliveryStage(forChapter: cfg.chapterNumber),
-                      !stage.deliveryBaseline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                params["control_instruction"] = stage.deliveryBaseline
-            }
-            params["max_tokens"] = String(max(220, seg.spokenText.count * 6))
-        } else if mainEntry.providerID == MLXQwen3TTSProvider.voiceDesignProviderIdentifier {
-            let basePrompt = normalizedDesignPrompt(for: card)
-            let control = isNarrator ? "" : card.effectiveControlInstruction(forChapter: cfg.chapterNumber, direction: seg.direction)
-            params["voice_design_prompt"] = control.isEmpty ? basePrompt : "\(basePrompt)当前语气：\(control)。"
-            params["language"] = "Chinese"
-            params["temperature"] = isNarrator ? "0.35" : "0.48"
-            params["top_p"] = isNarrator ? "0.80" : "0.85"
-        } else {
-            throw NodeExecutionError.unsupportedCapability("Unsupported main TTS provider in P1 DAG: \(mainEntry.providerID)")
+            verifiedAnchorPath = anchorURL.path
+        }
+
+        let speechReq: SpeechRequest
+        do {
+            speechReq = try SpeechRequestBuilder.buildSegmentSynthesisRequest(
+                segment: seg,
+                card: card,
+                chapterNumber: cfg.chapterNumber,
+                providerID: mainEntry.providerID,
+                verifiedAnchorPath: verifiedAnchorPath,
+                seed: 42
+            )
+        } catch {
+            throw NodeExecutionError.unsupportedCapability(error.localizedDescription)
         }
 
         let synthFP = card.synthesisFingerprint(
@@ -450,7 +428,6 @@ public actor RealMLXChapterNodeExecutor: NodeExecutorProtocol {
             modelRevision: mainEntry.revision
         )
 
-        let speechReq = SpeechRequest(text: seg.spokenText, parameters: params)
         let audio = try await runtime.withTTSLease(entry: mainEntry, priority: node.priority) { provider in
             try await provider.synthesize(speechReq)
         }
@@ -640,19 +617,5 @@ public actor RealMLXChapterNodeExecutor: NodeExecutorProtocol {
 
         stderrLog(String(format: "[DAG][%@] Rendered %.2fs @ %dHz -> %@", node.nodeID, timeline.totalDurationSeconds, sampleRate, m4aAsset.assetID))
         return .completed(outputAssetID: m4aAsset.assetID, outputPayloadJSON: "{\"m4a_asset_id\":\"\(m4aAsset.assetID)\",\"duration_seconds\":\(timeline.totalDurationSeconds),\"sample_rate\":\(sampleRate)}")
-    }
-
-    private func normalizedDesignPrompt(for card: CharacterVoiceCard) -> String {
-        if card.characterID == "char_narrator" {
-            return Self.narratorCalmPrompt
-        }
-        let base = card.voiceDesignPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if base.isEmpty {
-            return "标准普通话青年男声，吐字清晰自然，语速适中。"
-        }
-        if base.contains("普通话") || base.contains("方言") {
-            return base
-        }
-        return "标准普通话，\(base)"
     }
 }

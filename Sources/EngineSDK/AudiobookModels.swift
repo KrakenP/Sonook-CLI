@@ -383,6 +383,9 @@ public struct SegmentVerificationEntry: Codable, Equatable, Sendable {
     public let assetIntact: Bool
     public let explicitlyApproved: Bool
     public let exportEligible: Bool
+    public let adjustedCER: Double?
+    public let failureReasons: [String]
+    public let hardBlocking: Bool
 
     public init(
         segmentID: String,
@@ -391,7 +394,10 @@ public struct SegmentVerificationEntry: Codable, Equatable, Sendable {
         audioAssetID: String?,
         assetIntact: Bool,
         explicitlyApproved: Bool,
-        exportEligible: Bool
+        exportEligible: Bool,
+        adjustedCER: Double? = nil,
+        failureReasons: [String] = [],
+        hardBlocking: Bool = false
     ) {
         self.segmentID = segmentID
         self.speakerID = speakerID
@@ -400,6 +406,23 @@ public struct SegmentVerificationEntry: Codable, Equatable, Sendable {
         self.assetIntact = assetIntact
         self.explicitlyApproved = explicitlyApproved
         self.exportEligible = exportEligible
+        self.adjustedCER = adjustedCER
+        self.failureReasons = failureReasons
+        self.hardBlocking = hardBlocking
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        segmentID = try c.decode(String.self, forKey: .segmentID)
+        speakerID = try c.decode(String.self, forKey: .speakerID)
+        status = try c.decode(SegmentStatus.self, forKey: .status)
+        audioAssetID = try c.decodeIfPresent(String.self, forKey: .audioAssetID)
+        assetIntact = try c.decode(Bool.self, forKey: .assetIntact)
+        explicitlyApproved = try c.decode(Bool.self, forKey: .explicitlyApproved)
+        exportEligible = try c.decode(Bool.self, forKey: .exportEligible)
+        adjustedCER = try c.decodeIfPresent(Double.self, forKey: .adjustedCER)
+        failureReasons = try c.decodeIfPresent([String].self, forKey: .failureReasons) ?? []
+        hardBlocking = try c.decodeIfPresent(Bool.self, forKey: .hardBlocking) ?? (!exportEligible && (!assetIntact || status == .pending || status == .failed))
     }
 
     enum CodingKeys: String, CodingKey {
@@ -410,6 +433,9 @@ public struct SegmentVerificationEntry: Codable, Equatable, Sendable {
         case assetIntact = "asset_intact"
         case explicitlyApproved = "explicitly_approved"
         case exportEligible = "export_eligible"
+        case adjustedCER = "adjusted_cer"
+        case failureReasons = "failure_reasons"
+        case hardBlocking = "hard_blocking"
     }
 }
 
@@ -417,52 +443,93 @@ public struct ChapterVerificationReport: Codable, Equatable, Sendable {
     public let chapterID: String
     public let chapterNumber: Int
     public let title: String
+    public let volumeNumber: Int?
+    public let volumeTitle: String?
     public let totalSegments: Int
     public let verifiedCount: Int
     public let approvedCount: Int
     public let needsReviewCount: Int
     public let pendingOrFailedCount: Int
     public let exportReady: Bool
+    public let softExportReady: Bool
     public let blockingSegmentIDs: [String]
+    public let hardBlockingSegmentIDs: [String]
+    public let softReviewSegmentIDs: [String]
     public let segments: [SegmentVerificationEntry]
 
     public init(
         chapterID: String,
         chapterNumber: Int,
         title: String,
+        volumeNumber: Int? = nil,
+        volumeTitle: String? = nil,
         totalSegments: Int,
         verifiedCount: Int,
         approvedCount: Int,
         needsReviewCount: Int,
         pendingOrFailedCount: Int,
         exportReady: Bool,
+        softExportReady: Bool? = nil,
         blockingSegmentIDs: [String],
+        hardBlockingSegmentIDs: [String]? = nil,
+        softReviewSegmentIDs: [String] = [],
         segments: [SegmentVerificationEntry]
     ) {
         self.chapterID = chapterID
         self.chapterNumber = chapterNumber
         self.title = title
+        self.volumeNumber = volumeNumber
+        self.volumeTitle = volumeTitle
         self.totalSegments = totalSegments
         self.verifiedCount = verifiedCount
         self.approvedCount = approvedCount
         self.needsReviewCount = needsReviewCount
         self.pendingOrFailedCount = pendingOrFailedCount
         self.exportReady = exportReady
+        let resolvedHard = hardBlockingSegmentIDs ?? blockingSegmentIDs
+        self.hardBlockingSegmentIDs = resolvedHard
+        self.softReviewSegmentIDs = softReviewSegmentIDs
+        self.softExportReady = softExportReady ?? (resolvedHard.isEmpty && totalSegments > 0)
         self.blockingSegmentIDs = blockingSegmentIDs
         self.segments = segments
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        chapterID = try c.decode(String.self, forKey: .chapterID)
+        chapterNumber = try c.decode(Int.self, forKey: .chapterNumber)
+        title = try c.decode(String.self, forKey: .title)
+        volumeNumber = try c.decodeIfPresent(Int.self, forKey: .volumeNumber)
+        volumeTitle = try c.decodeIfPresent(String.self, forKey: .volumeTitle)
+        totalSegments = try c.decode(Int.self, forKey: .totalSegments)
+        verifiedCount = try c.decode(Int.self, forKey: .verifiedCount)
+        approvedCount = try c.decode(Int.self, forKey: .approvedCount)
+        needsReviewCount = try c.decode(Int.self, forKey: .needsReviewCount)
+        pendingOrFailedCount = try c.decode(Int.self, forKey: .pendingOrFailedCount)
+        exportReady = try c.decode(Bool.self, forKey: .exportReady)
+        blockingSegmentIDs = try c.decode([String].self, forKey: .blockingSegmentIDs)
+        hardBlockingSegmentIDs = try c.decodeIfPresent([String].self, forKey: .hardBlockingSegmentIDs) ?? blockingSegmentIDs
+        softReviewSegmentIDs = try c.decodeIfPresent([String].self, forKey: .softReviewSegmentIDs) ?? []
+        softExportReady = try c.decodeIfPresent(Bool.self, forKey: .softExportReady) ?? (hardBlockingSegmentIDs.isEmpty && totalSegments > 0)
+        segments = try c.decode([SegmentVerificationEntry].self, forKey: .segments)
     }
 
     enum CodingKeys: String, CodingKey {
         case chapterID = "chapter_id"
         case chapterNumber = "chapter_number"
         case title
+        case volumeNumber = "volume_number"
+        case volumeTitle = "volume_title"
         case totalSegments = "total_segments"
         case verifiedCount = "verified_count"
         case approvedCount = "approved_count"
         case needsReviewCount = "needs_review_count"
         case pendingOrFailedCount = "pending_or_failed_count"
         case exportReady = "export_ready"
+        case softExportReady = "soft_export_ready"
         case blockingSegmentIDs = "blocking_segment_ids"
+        case hardBlockingSegmentIDs = "hard_blocking_segment_ids"
+        case softReviewSegmentIDs = "soft_review_segment_ids"
         case segments
     }
 }
@@ -470,25 +537,35 @@ public struct ChapterVerificationReport: Codable, Equatable, Sendable {
 public struct ProjectVerificationReport: Codable, Equatable, Sendable {
     public let projectID: String
     public let exportReady: Bool
+    public let softExportReady: Bool
     public let totalSegments: Int
     public let verifiedSegments: Int
     public let approvedSegments: Int
     public let blockingSegmentIDs: [String]
+    public let hardBlockingSegmentIDs: [String]
+    public let softReviewSegmentIDs: [String]
     public let chapters: [ChapterVerificationReport]
     public let inspectedM4B: M4BVerificationReport?
 
     public init(
         projectID: String,
         exportReady: Bool,
+        softExportReady: Bool? = nil,
         totalSegments: Int,
         verifiedSegments: Int,
         approvedSegments: Int,
         blockingSegmentIDs: [String],
+        hardBlockingSegmentIDs: [String]? = nil,
+        softReviewSegmentIDs: [String] = [],
         chapters: [ChapterVerificationReport],
         inspectedM4B: M4BVerificationReport? = nil
     ) {
         self.projectID = projectID
         self.exportReady = exportReady
+        let resolvedHard = hardBlockingSegmentIDs ?? blockingSegmentIDs
+        self.hardBlockingSegmentIDs = resolvedHard
+        self.softReviewSegmentIDs = softReviewSegmentIDs
+        self.softExportReady = softExportReady ?? (resolvedHard.isEmpty && totalSegments > 0)
         self.totalSegments = totalSegments
         self.verifiedSegments = verifiedSegments
         self.approvedSegments = approvedSegments
@@ -497,13 +574,31 @@ public struct ProjectVerificationReport: Codable, Equatable, Sendable {
         self.inspectedM4B = inspectedM4B
     }
 
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        projectID = try c.decode(String.self, forKey: .projectID)
+        exportReady = try c.decode(Bool.self, forKey: .exportReady)
+        totalSegments = try c.decode(Int.self, forKey: .totalSegments)
+        verifiedSegments = try c.decode(Int.self, forKey: .verifiedSegments)
+        approvedSegments = try c.decode(Int.self, forKey: .approvedSegments)
+        blockingSegmentIDs = try c.decode([String].self, forKey: .blockingSegmentIDs)
+        hardBlockingSegmentIDs = try c.decodeIfPresent([String].self, forKey: .hardBlockingSegmentIDs) ?? blockingSegmentIDs
+        softReviewSegmentIDs = try c.decodeIfPresent([String].self, forKey: .softReviewSegmentIDs) ?? []
+        softExportReady = try c.decodeIfPresent(Bool.self, forKey: .softExportReady) ?? (hardBlockingSegmentIDs.isEmpty && totalSegments > 0)
+        chapters = try c.decode([ChapterVerificationReport].self, forKey: .chapters)
+        inspectedM4B = try c.decodeIfPresent(M4BVerificationReport.self, forKey: .inspectedM4B)
+    }
+
     enum CodingKeys: String, CodingKey {
         case projectID = "project_id"
         case exportReady = "export_ready"
+        case softExportReady = "soft_export_ready"
         case totalSegments = "total_segments"
         case verifiedSegments = "verified_segments"
         case approvedSegments = "approved_segments"
         case blockingSegmentIDs = "blocking_segment_ids"
+        case hardBlockingSegmentIDs = "hard_blocking_segment_ids"
+        case softReviewSegmentIDs = "soft_review_segment_ids"
         case chapters
         case inspectedM4B = "inspected_m4b"
     }

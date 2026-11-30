@@ -62,7 +62,7 @@ public struct ImportedBook: Equatable, Sendable {
 }
 
 public enum ContentImporter: Sendable {
-    public static let parserVersion = "contentkit_v1"
+    public static let parserVersion = "contentkit_v2"
 
     public static func detectFormat(fileName: String) throws -> SourceFormat {
         switch URL(fileURLWithPath: fileName).pathExtension.lowercased() {

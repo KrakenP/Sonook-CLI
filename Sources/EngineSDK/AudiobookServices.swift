@@ -116,6 +116,7 @@ extension SonookEngine {
         llmModelID: String? = nil,
         maxCharacters: Int = 0,
         seed: UInt64 = 42,
+        skipExistingScripts: Bool = false,
         progress: @escaping @Sendable (String) -> Void = { _ in },
         onEvent: (@Sendable (BuildProgressEvent) -> Void)? = nil
     ) async throws -> BookAnalysisReport {
@@ -135,6 +136,54 @@ extension SonookEngine {
         )
 
         var catalog = try await store.loadCatalog(projectID: projectID)
+
+        // When resuming an existing project (`skipExistingScripts == true`), reuse intact analyzed scripts
+        // for the exact same sourceDocumentRevision and avoid loading the LLM at all if nothing needs analysis.
+        var cachedSummariesByChapterID: [String: ChapterAnalysisSummary] = [:]
+        var chaptersToAnalyze: [ChapterRecord] = []
+        if skipExistingScripts {
+            for chapter in selectedChapters {
+                if let existing = try await store.loadScript(projectID: projectID, chapterID: chapter.chapterID),
+                   existing.sourceDocumentRevision == chapter.sourceDocumentRevision,
+                   !existing.segments.isEmpty {
+                    let dialogueCount = existing.segments.filter { $0.speakerID != "char_narrator" }.count
+                    let reviewCount = existing.segments.filter {
+                        AttributionReviewFlags.hasUnresolvedFlag(in: $0.attributionEvidence)
+                    }.count
+                    cachedSummariesByChapterID[chapter.chapterID] = ChapterAnalysisSummary(
+                        chapterID: chapter.chapterID,
+                        chapterNumber: chapter.chapterNumber,
+                        title: chapter.title,
+                        segmentCount: existing.segments.count,
+                        dialogueSegmentCount: dialogueCount,
+                        autoAttributedCount: existing.segments.count - reviewCount,
+                        needsReviewCount: reviewCount,
+                        coverageRatio: 1.0,
+                        scriptAssetID: "cached",
+                        proposedStagesCount: 0
+                    )
+                } else {
+                    chaptersToAnalyze.append(chapter)
+                }
+            }
+            if chaptersToAnalyze.isEmpty, let existingCatalog = catalog {
+                let ordered = selectedChapters.compactMap { cachedSummariesByChapterID[$0.chapterID] }
+                onEvent?(.init(stage: .analyzing, completed: selectedChapters.count, total: selectedChapters.count,
+                               message: "已复用 \(ordered.count) 章分析结果（跳过 LLM）"))
+                progress("[Analyze] Reusing cached scripts for all \(ordered.count) selected chapter(s).")
+                return BookAnalysisReport(
+                    projectID: projectID,
+                    llmModelID: llmEntry.modelID,
+                    seed: seed,
+                    catalogRevision: existingCatalog.revision,
+                    characterCount: existingCatalog.cards.count,
+                    chapters: ordered
+                )
+            }
+        } else {
+            chaptersToAnalyze = selectedChapters
+        }
+
         let initialMemories = try await store.chapterMemoriesUpTo(projectID: projectID, maxChapterNumber: Int.max)
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -143,6 +192,7 @@ extension SonookEngine {
         // while checkpointing catalog + script + chapter memory incrementally after EVERY chapter.
         let initialCatalog = catalog
         let storeRef = store
+        let cachedMap = cachedSummariesByChapterID
         let analysisBatch: (CharacterVoiceCatalog, [ChapterAnalysisSummary]) =
             try await runtime.withLLMLease(entry: llmEntry, priority: .background) { provider in
                 var rollingCatalog = initialCatalog
@@ -151,6 +201,12 @@ extension SonookEngine {
 
                 for (index, chapter) in selectedChapters.enumerated() {
                     try Task.checkCancellation()
+                    if let cached = cachedMap[chapter.chapterID] {
+                        batchSummaries.append(cached)
+                        onEvent?(.init(stage: .analyzing, completed: index + 1, total: selectedChapters.count,
+                                       message: "第 \(chapter.chapterNumber) 章已复用分析缓存"))
+                        continue
+                    }
                     onEvent?(.init(stage: .analyzing, completed: index, total: selectedChapters.count,
                                    message: "正在分析第 \(chapter.chapterNumber) 章"))
                     progress("[Analyze] Segmenting \(chapter.chapterID) (\(chapter.title))...")
@@ -278,6 +334,77 @@ extension SonookEngine {
             characterCount: analysisBatch.0.cards.count,
             chapters: analysisBatch.1
         )
+    }
+
+    /// Installs an external human/studio reference WAV + verbatim transcript as `char_narrator`'s immutable timbre anchor.
+    /// Idempotent when the same WAV content and transcript are already bound.
+    public func applyExternalNarratorAnchor(
+        projectID: String,
+        wavURL: URL,
+        referenceText: String
+    ) async throws {
+        guard try await store.project(id: projectID) != nil else {
+            throw EngineSDKError.projectNotFound(projectID)
+        }
+        let cleanedText = referenceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedText.isEmpty else {
+            throw EngineSDKError.invalidInput("--narrator-ref-text must not be empty")
+        }
+        guard FileManager.default.fileExists(atPath: wavURL.path) else {
+            throw EngineSDKError.invalidInput("Narrator reference audio not found: \(wavURL.path)")
+        }
+
+        let (samples, sr) = try PCMCodec.readMonoSamples(from: wavURL)
+        guard !samples.isEmpty, sr > 0 else {
+            throw EngineSDKError.invalidInput("Narrator reference audio contains no PCM samples: \(wavURL.path)")
+        }
+        let wavData = try PCMCodec.encodeWAVData(samples: samples, sampleRate: sr)
+        let asset = try await store.commitBytes(
+            wavData,
+            projectID: projectID,
+            kind: .voiceAudition,
+            fileExtension: "wav",
+            sampleRate: sr,
+            frameCount: samples.count,
+            provenance: AssetProvenance(
+                characterID: "char_narrator",
+                providerID: "external-reference",
+                modelID: wavURL.lastPathComponent,
+                modelRevision: "user"
+            )
+        )
+
+        var catalog = try await store.loadCatalog(projectID: projectID)
+            ?? CharacterVoiceCatalog(projectID: projectID, revision: 1, cards: [NarrativeAnalyzer.defaultNarratorCard()])
+        var cards = catalog.cards
+        let durationSec = Double(samples.count) / Double(sr)
+        let newAnchor = VoiceTimbreAnchor(
+            anchorID: "anc_char_narrator_ext_\(asset.fileSHA256.prefix(8))",
+            assetID: asset.assetID,
+            fileSHA256: asset.fileSHA256,
+            generatorProviderID: "external-reference",
+            generatorModelID: wavURL.lastPathComponent,
+            designPrompt: SpeechRequestBuilder.narratorCalmPrompt,
+            auditionText: cleanedText,
+            sampleRate: sr,
+            durationSeconds: durationSec,
+            createdAtISO8601: ISO8601DateFormatter().string(from: Date())
+        )
+        if let idx = cards.firstIndex(where: { $0.characterID == "char_narrator" }) {
+            if let existing = cards[idx].timbreAnchor,
+               existing.fileSHA256 == newAnchor.fileSHA256,
+               existing.auditionText == newAnchor.auditionText {
+                return
+            }
+            cards[idx].timbreAnchor = newAnchor
+            cards[idx].revision += 1
+        } else {
+            var narrator = NarrativeAnalyzer.defaultNarratorCard()
+            narrator.timbreAnchor = newAnchor
+            cards.insert(narrator, at: 0)
+        }
+        catalog = CharacterVoiceCatalog(projectID: projectID, revision: catalog.revision + 1, cards: cards)
+        try await store.saveCatalog(catalog)
     }
 
     // MARK: - Character Voice Cards & Workspace Output Paths
@@ -634,7 +761,50 @@ extension SonookEngine {
         try await inspectBook(projectID: projectID, chapterSpec: chapterSpec, m4bURL: m4bURL).report
     }
 
-    private func inspectBook(projectID: String, chapterSpec: String?, m4bURL: URL? = nil) async throws
+    /// Classifies whether an unapproved, non-verified segment has a hard defect (missing/corrupted/failed/silent/truncated/severe omission/severe CER)
+    /// versus a minor ASR discrepancy or attribution spot-check item.
+    public static func isHardBlockingSegment(
+        segment: ScriptSegment,
+        assetIntact: Bool,
+        audit: SegmentQualityAudit?
+    ) -> Bool {
+        guard assetIntact else { return true }
+        switch segment.status {
+        case .pending, .failed:
+            return true
+        case .verified:
+            return false
+        case .synthesized, .needsReview:
+            guard let audit else { return false }
+            let hardReasons: Set<String> = [
+                QualityReason.truncated.rawValue,
+                QualityReason.silent.rawValue,
+                QualityReason.clipping.rawValue,
+                QualityReason.internalSilence.rawValue
+            ]
+            if audit.failureReasons.contains(where: { hardReasons.contains($0) }) {
+                return true
+            }
+            let normalizedRefLen = max(1, ChineseCERCalculator.normalize(segment.spokenText, normalizeNumerals: true).count)
+            // Short 1-3 character interjections/onomatopoeia (e.g. "沙沙", "嗤——") often trigger high ASR CER
+            // even when audio is intact; treat them as soft spot-checks unless audio integrity failed.
+            if normalizedRefLen >= 6 && audit.adjustedCER > 0.35 {
+                return true
+            }
+            if normalizedRefLen >= 4 && audit.adjustedCER > 0.50 {
+                return true
+            }
+            if audit.deletions >= 3 && Double(audit.deletions) / Double(normalizedRefLen) > 0.15 {
+                return true
+            }
+            if audit.insertions >= 4 && Double(audit.insertions) / Double(normalizedRefLen) > 0.20 {
+                return true
+            }
+            return false
+        }
+    }
+
+    private func inspectBook(projectID: String, chapterSpec: String?, m4bURL: URL? = nil, allowSoftReview: Bool = false) async throws
         -> (report: ProjectVerificationReport, chapters: [(chapter: ChapterRecord, script: ScriptDocument)], totalChapterCount: Int) {
         guard try await store.project(id: projectID) != nil else {
             throw EngineSDKError.projectNotFound(projectID)
@@ -642,9 +812,12 @@ extension SonookEngine {
         let allChapters = try productionChapters(projectID: projectID)
         guard !allChapters.isEmpty else { throw EngineSDKError.sourceNotImported(projectID) }
         let selectedChapters = try ChapterSelection.select(from: allChapters, spec: chapterSpec)
+        let audits = try await loadQualityAudits(projectID: projectID)
         var chapters: [(chapter: ChapterRecord, script: ScriptDocument)] = []
         var chapterReports: [ChapterVerificationReport] = []
         var allBlocking: [String] = []
+        var allHardBlocking: [String] = []
+        var allSoftReview: [String] = []
         var totalSegs = 0
         var totalVerified = 0
         var totalApproved = 0
@@ -652,20 +825,27 @@ extension SonookEngine {
         for ch in selectedChapters {
             guard var script = try await store.loadScript(projectID: projectID, chapterID: ch.chapterID),
                   script.sourceDocumentRevision == ch.sourceDocumentRevision else {
+                let marker = "\(ch.chapterID):unanalyzed"
                 chapterReports.append(ChapterVerificationReport(
                     chapterID: ch.chapterID,
                     chapterNumber: ch.chapterNumber,
                     title: ch.title,
+                    volumeNumber: ch.volumeNumber,
+                    volumeTitle: ch.volumeTitle,
                     totalSegments: 0,
                     verifiedCount: 0,
                     approvedCount: 0,
                     needsReviewCount: 0,
                     pendingOrFailedCount: 0,
                     exportReady: false,
-                    blockingSegmentIDs: ["\(ch.chapterID):unanalyzed"],
+                    softExportReady: false,
+                    blockingSegmentIDs: [marker],
+                    hardBlockingSegmentIDs: [marker],
+                    softReviewSegmentIDs: [],
                     segments: []
                 ))
-                allBlocking.append("\(ch.chapterID):unanalyzed")
+                allBlocking.append(marker)
+                allHardBlocking.append(marker)
                 continue
             }
 
@@ -674,6 +854,8 @@ extension SonookEngine {
 
             var entries: [SegmentVerificationEntry] = []
             var chBlocking: [String] = []
+            var chHardBlocking: [String] = []
+            var chSoftReview: [String] = []
             var chVerified = 0
             var chApproved = 0
             var chNeedsReview = 0
@@ -687,8 +869,10 @@ extension SonookEngine {
                 } else {
                     intact = false
                 }
+                let audit = seg.audioArtifactID.flatMap { audits.byAssetID[$0] } ?? audits.bySegmentID[seg.segmentID]
                 let approved = seg.audioArtifactID != nil && approvalBySegID[seg.segmentID]?.approvedAssetID == seg.audioArtifactID
                 let eligible = intact && (seg.status == .verified || approved)
+                let hardBlocking = !eligible && Self.isHardBlockingSegment(segment: seg, assetIntact: intact, audit: audit)
 
                 if seg.status == .verified && intact {
                     chVerified += 1
@@ -698,12 +882,22 @@ extension SonookEngine {
                     script.segments[index].status = .verified
                 } else if seg.status == .needsReview {
                     chNeedsReview += 1
+                    if allowSoftReview && !hardBlocking && intact {
+                        // Render-only snapshot admits soft-review segments for single-command export
+                        // while preserving persisted `.needsReview` status in storage and verify-report.json.
+                        script.segments[index].status = .verified
+                    }
                 } else {
                     chPendingOrFailed += 1
                 }
 
                 if !eligible {
                     chBlocking.append(seg.segmentID)
+                    if hardBlocking {
+                        chHardBlocking.append(seg.segmentID)
+                    } else {
+                        chSoftReview.append(seg.segmentID)
+                    }
                 }
 
                 entries.append(SegmentVerificationEntry(
@@ -713,28 +907,42 @@ extension SonookEngine {
                     audioAssetID: seg.audioArtifactID,
                     assetIntact: intact,
                     explicitlyApproved: approved,
-                    exportEligible: eligible
+                    exportEligible: eligible,
+                    adjustedCER: audit?.adjustedCER,
+                    failureReasons: audit?.failureReasons ?? [],
+                    hardBlocking: hardBlocking
                 ))
             }
 
-            if script.segments.isEmpty { chBlocking.append("\(ch.chapterID):empty") }
+            if script.segments.isEmpty {
+                let emptyMarker = "\(ch.chapterID):empty"
+                chBlocking.append(emptyMarker)
+                chHardBlocking.append(emptyMarker)
+            }
             chapters.append((ch, script))
             totalSegs += script.segments.count
             totalVerified += chVerified
             totalApproved += chApproved
             allBlocking.append(contentsOf: chBlocking)
+            allHardBlocking.append(contentsOf: chHardBlocking)
+            allSoftReview.append(contentsOf: chSoftReview)
 
             chapterReports.append(ChapterVerificationReport(
                 chapterID: ch.chapterID,
                 chapterNumber: ch.chapterNumber,
                 title: ch.title,
+                volumeNumber: ch.volumeNumber,
+                volumeTitle: ch.volumeTitle,
                 totalSegments: script.segments.count,
                 verifiedCount: chVerified,
                 approvedCount: chApproved,
                 needsReviewCount: chNeedsReview,
                 pendingOrFailedCount: chPendingOrFailed,
                 exportReady: chBlocking.isEmpty && !script.segments.isEmpty,
+                softExportReady: chHardBlocking.isEmpty && !script.segments.isEmpty,
                 blockingSegmentIDs: chBlocking,
+                hardBlockingSegmentIDs: chHardBlocking,
+                softReviewSegmentIDs: chSoftReview,
                 segments: entries
             ))
         }
@@ -749,10 +957,13 @@ extension SonookEngine {
         let report = ProjectVerificationReport(
             projectID: projectID,
             exportReady: allBlocking.isEmpty && totalSegs > 0,
+            softExportReady: allHardBlocking.isEmpty && totalSegs > 0,
             totalSegments: totalSegs,
             verifiedSegments: totalVerified,
             approvedSegments: totalApproved,
             blockingSegmentIDs: allBlocking,
+            hardBlockingSegmentIDs: allHardBlocking,
+            softReviewSegmentIDs: allSoftReview,
             chapters: chapterReports,
             inspectedM4B: inspectedM4B
         )
@@ -775,6 +986,7 @@ extension SonookEngine {
         soundLibraryDirectory: URL? = nil,
         sfxHelperExecutable: URL? = nil,
         sfxLicenseTag: String? = nil,
+        allowSoftReview: Bool = false,
         progress: @escaping @Sendable (String) -> Void = { _ in }
     ) async throws -> BookExportReport {
         guard let project = try await store.project(id: projectID) else {
@@ -783,7 +995,8 @@ extension SonookEngine {
         let render = try await renderBook(projectID: projectID, chapterSpec: chapterSpec, chapterGapMs: chapterGapMs,
             ambientFileURL: ambientFileURL, ambientGainDB: ambientGainDB, ambientDuckingDB: ambientDuckingDB,
             soundscapeEnabled: soundscapeEnabled, soundLibraryDirectory: soundLibraryDirectory,
-            sfxHelperExecutable: sfxHelperExecutable, sfxLicenseTag: sfxLicenseTag, progress: progress)
+            sfxHelperExecutable: sfxHelperExecutable, sfxLicenseTag: sfxLicenseTag,
+            allowSoftReview: allowSoftReview, progress: progress)
         let timeline = render.timeline
         let bookTitle = title ?? project.name
         let resolvedDestinationURL = destinationURL ?? SonookWorkspaceLayout.defaultAudiobookOutputURL(
@@ -878,17 +1091,25 @@ extension SonookEngine {
     func renderBook(projectID: String, chapterSpec: String?, chapterGapMs: Int,
                     ambientFileURL: URL? = nil, ambientGainDB: Double = -24, ambientDuckingDB: Double = -8,
                     soundscapeEnabled: Bool, soundLibraryDirectory: URL?, sfxHelperExecutable: URL?,
-                    sfxLicenseTag: String?, progress: @Sendable (String) -> Void) async throws -> RenderedProduction {
+                    sfxLicenseTag: String?, allowSoftReview: Bool = false,
+                    progress: @Sendable (String) -> Void) async throws -> RenderedProduction {
         try Self.validateSoundscapeOptions(enabled: soundscapeEnabled, library: soundLibraryDirectory,
                                            helper: sfxHelperExecutable, license: sfxLicenseTag)
         guard !soundscapeEnabled || ambientFileURL == nil else {
             throw EngineSDKError.invalidInput("Choose a manual ambient bed or a planned soundscape for this export")
         }
 
-        // Formal Export Gate: every segment MUST be verified OR explicitly approved with intact SHA-256 WAV!
-        let inspected = try await inspectBook(projectID: projectID, chapterSpec: chapterSpec)
-        guard inspected.report.exportReady else {
-            throw EngineSDKError.exportGateBlocked(inspected.report.blockingSegmentIDs)
+        // Formal Export Gate: every segment MUST be verified OR explicitly approved with intact SHA-256 WAV
+        // (unless single-command soft-review mode is active, in which case hard defects still strictly block).
+        let inspected = try await inspectBook(projectID: projectID, chapterSpec: chapterSpec, allowSoftReview: allowSoftReview)
+        if allowSoftReview {
+            guard inspected.report.softExportReady else {
+                throw EngineSDKError.exportGateBlocked(inspected.report.hardBlockingSegmentIDs)
+            }
+        } else {
+            guard inspected.report.exportReady else {
+                throw EngineSDKError.exportGateBlocked(inspected.report.blockingSegmentIDs)
+            }
         }
 
         var soundscapes: [(ChapterSoundscapePlan, ScriptDocument)] = []

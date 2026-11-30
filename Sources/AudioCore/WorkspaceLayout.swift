@@ -111,6 +111,106 @@ public enum SonookWorkspaceLayout: Sendable {
         return outputDirectory.appendingPathComponent("\(name).\(format.rawValue)", isDirectory: false)
     }
 
+    /// Sanitizes a volume or chapter heading into an underscore-separated human-readable path component
+    /// (e.g. `"第一卷：临溪夜雨"` -> `"第一卷_临溪夜雨"`, `"第二章 朱砂死印"` -> `"第二章_朱砂死印"`).
+    public static func sanitizeHierarchyComponent(
+        _ raw: String,
+        fallback: String = "untitled",
+        maxLength: Int = 60
+    ) -> String {
+        let separators: Set<Character> = ["/", "\\", ":", "：", "*", "?", "\"", "<", ">", "|", "\t"]
+        var mapped = ""
+        mapped.reserveCapacity(raw.count)
+        for ch in raw {
+            if separators.contains(ch) || ch.isWhitespace || ch.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
+                mapped.append("_")
+            } else {
+                mapped.append(ch)
+            }
+        }
+        var collapsed = ""
+        var prevUnderscore = false
+        for ch in mapped {
+            if ch == "_" {
+                if !prevUnderscore {
+                    collapsed.append(ch)
+                    prevUnderscore = true
+                }
+            } else {
+                collapsed.append(ch)
+                prevUnderscore = false
+            }
+        }
+        let trimmed = collapsed.trimmingCharacters(in: CharacterSet(charactersIn: "_-."))
+        guard !trimmed.isEmpty, trimmed != ".", trimmed != ".." else {
+            return fallback
+        }
+        if trimmed.count > maxLength {
+            return String(trimmed.prefix(maxLength)).trimmingCharacters(in: CharacterSet(charactersIn: "_-."))
+        }
+        return trimmed
+    }
+
+    public static func volumeDirectoryName(volumeNumber: Int, volumeTitle: String) -> String {
+        let safeTitle = sanitizeHierarchyComponent(volumeTitle, fallback: "volume_\(volumeNumber)")
+        return String(format: "%02d_%@", max(0, volumeNumber), safeTitle)
+    }
+
+    public static func chapterAudioFileName(
+        chapterNumber: Int,
+        chapterTitle: String,
+        audioMode: ExportAudioMode,
+        format: ExportFormat
+    ) -> String {
+        let safeTitle = sanitizeHierarchyComponent(chapterTitle, fallback: String(format: "ch%03d", max(0, chapterNumber)))
+        var stem = String(format: "%03d_%@", max(0, chapterNumber), safeTitle)
+        if audioMode != .dry {
+            stem += "_\(audioMode.rawValue)"
+        }
+        return "\(stem).\(format.rawValue)"
+    }
+
+    /// Resolves per-chapter output audio URL in sidecar mode:
+    /// - With volumes: `<outputDirectory>/<01_第一卷_临溪夜雨>/<002_第二章_朱砂死印>.<ext>`
+    /// - Without volumes: `<outputDirectory>/<002_第二章_朱砂死印>.<ext>`
+    public static func sidecarChapterOutputURL(
+        in outputDirectory: URL,
+        chapter: ChapterRecord,
+        hasVolumes: Bool,
+        audioMode: ExportAudioMode,
+        format: ExportFormat
+    ) -> URL {
+        let fileName = chapterAudioFileName(
+            chapterNumber: chapter.chapterNumber,
+            chapterTitle: chapter.title,
+            audioMode: audioMode,
+            format: format
+        )
+        if hasVolumes, let volNum = chapter.volumeNumber, let volTitle = chapter.volumeTitle, !volTitle.isEmpty {
+            let volDir = outputDirectory.appendingPathComponent(
+                volumeDirectoryName(volumeNumber: volNum, volumeTitle: volTitle),
+                isDirectory: true
+            )
+            return volDir.appendingPathComponent(fileName, isDirectory: false)
+        }
+        return outputDirectory.appendingPathComponent(fileName, isDirectory: false)
+    }
+
+    /// Resolves merged per-volume output audio URL when `--merge-volume` is requested.
+    public static func sidecarVolumeOutputURL(
+        in outputDirectory: URL,
+        volumeNumber: Int,
+        volumeTitle: String,
+        audioMode: ExportAudioMode,
+        format: ExportFormat
+    ) -> URL {
+        var stem = volumeDirectoryName(volumeNumber: volumeNumber, volumeTitle: volumeTitle)
+        if audioMode != .dry {
+            stem += "_\(audioMode.rawValue)"
+        }
+        return outputDirectory.appendingPathComponent("\(stem).\(format.rawValue)", isDirectory: false)
+    }
+
     public static func isQuickBuildSourceArgument(
         _ arg: String, fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
     ) -> Bool {

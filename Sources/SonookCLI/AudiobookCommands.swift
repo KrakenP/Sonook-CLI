@@ -49,7 +49,8 @@ extension SonookCLI {
             let doc = report.sourceDocument
             print("Imported '\(doc.originalFileName)' into \(doc.projectID) (rev=\(doc.sourceDocumentRevision), format=\(doc.format.rawValue), encoding=\(doc.detectedEncoding), bytes=\(doc.totalUTF8Bytes), chapters=\(doc.chapterCount))")
             for ch in report.chapters.prefix(15) {
-                print("  \(ch.chapterID)\t#\(ch.chapterNumber)\t\(ch.title)\t[\(ch.sourceSpan.start)..\(ch.sourceSpan.endExclusive))")
+                let vol = ch.volumeTitle.map { "[\($0)] " } ?? ""
+                print("  \(ch.chapterID)\t#\(ch.chapterNumber)\t\(vol)\(ch.title)\t[\(ch.sourceSpan.start)..\(ch.sourceSpan.endExclusive))")
             }
             if report.chapters.count > 15 {
                 print("  ... (+\(report.chapters.count - 15) more chapters; run `sonook chapter list --project \(projectID)`)")
@@ -78,7 +79,8 @@ extension SonookCLI {
             } else {
                 for ch in chapters {
                     let bytes = ch.sourceSpan.endExclusive - ch.sourceSpan.start
-                    print("\(ch.chapterID)\t#\(ch.chapterNumber)\t\(bytes)B\t\(ch.title)")
+                    let vol = ch.volumeTitle.map { "[\($0)] " } ?? ""
+                    print("\(ch.chapterID)\t#\(ch.chapterNumber)\t\(bytes)B\t\(vol)\(ch.title)")
                 }
             }
         default:
