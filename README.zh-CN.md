@@ -44,7 +44,7 @@ CLI 与 Swift 客户端调用同一套应用服务。AudioCore 定义共享契�
 
 ## 安装并制作第一章
 
-需要 Apple Silicon Mac、macOS 14 或更高版本，以及提供 Swift 6.3 或更高版本和 Metal Toolchain 的完整 Xcode。进入 **1.0 发行版源码根目录**执行以下命令。首次构建时，SwiftPM 会获取锁定版本的依赖。
+需要 Apple Silicon Mac、macOS 14 或更高版本，以及提供 Swift 6.3 或更高版本和 Metal Toolchain 的完整 Xcode。进入 **发行版源码根目录**执行以下命令。首次构建时，SwiftPM 会获取锁定版本的依赖。
 
 ```sh
 git clone https://github.com/KrakenP/Sonook-CLI.git
@@ -77,21 +77,22 @@ sonook model register --id qwen3-asr --kind asr --provider qwen3-asr-mlx --path 
 sonook model list
 ```
 
-直接把任意 TXT、Markdown 或 EPUB 文件传给 `sonook`，它会在原文所在目录创建 `<书名>_sonook/` 文件夹，按五阶段实时显示本地模型进度，并在完成后把通用可播的 M4A 有声书、时间轴、角色声卡和质检报告直接放进该文件夹。
+直接把任意 TXT、Markdown 或 EPUB 文件传给 `sonook`，它会在原文同级创建 `<书名>_sonook/` 文件夹（可用 `--out <目录>` 覆盖），自动识别「卷 + 章」层级结构并按五阶段实时显示进度，默认逐章导出通用可播的 M4A（检测到分卷时自动按 `01_第一卷_xxx/001_第一章_xxx.m4a` 分目录归档，无分卷时直接平铺逐章存放），同时生成时间轴、角色声卡和 `verify-report.json`。重复执行同一命令会自动续跑已有工程，复用已完成的分析与合成缓存。
 
 ```sh
 sonook Tests/AudioCoreTests/Fixtures/p0-unit-sample.txt
 ```
 
-也可以按需追加章节、切换 `--format m4b`（带章节书签）或 `wav`，或用 `sonook build` 将成品统一放进 `~/Sonook` 工作区：
+也可以按需指定章节范围、切换 `--single-file`（合并单文件）或 `--merge-volume`（按卷合并）、选择 `--format m4b` / `wav`、开启 `--strict-review` 严格拦截、绑定外部旁白干声参考（`--narrator-ref-audio` + `--narrator-ref-text`），或用 `sonook build` 将成品统一放进 `~/Sonook` 工作区：
 
 ```sh
 book=Tests/AudioCoreTests/Fixtures/p0-unit-sample.txt
-sonook "$book" --chapters 1 --publish
+sonook "$book" --chapters 1-2 --publish
+sonook "$book" --single-file --format m4b
 sonook build "$book" --name "Ferry Bells" --chapters 1 --format m4b --publish
 ```
 
-完成后会打印输出目录和成品路径。如果质检拦下某句，可查看文件夹里的 `verify-report.json` 并按提示只重录或放行该片段。任务中断后，用 `sonook job resume <job-id>` 从检查点续跑。
+完成后会打印输出目录和成品路径。轻微 ASR 差异会记录到 `verify-report.json` 供事后抽检而不会卡死整本导出（如需严格拦截可加 `--strict-review`）；真正的静音、截断或严重漏字仍会拦截并给出修复命令。
 
 ### 分步制作
 

@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.1.0 — Steady VoxCPM2 Narration & Upgraded One-Command Workflow
+
+This release fixes sentence-to-sentence narrator timbre/emotion drift in VoxCPM2 synthesis and upgrades the single-command `sonook <file>` workflow for multi-volume, long-form audiobooks.
+
+### Highlights & New Features
+- **One-command `sonook <file>` with sidecar output & live progress**: Pass any TXT, Markdown, or EPUB directly to `sonook <file>` to generate per-chapter M4A audiobooks (default), timelines, character voice cards, and `verify-report.json` in `<title>_sonook/` next to the source file.
+- **Volume + chapter hierarchy parsing (`contentkit_v2`)**: Automatically detects Chinese/English volume headings (e.g., `第一卷：临溪夜雨`, `卷二 xxx`, `## 第一卷`, `Volume 1`) and chapter headings (`### 第一章`, `第一章`, `Chapter 1`), creating ordered volume folders (`01_第一卷_临溪夜雨/001_第一章_南巷旧铺.m4a`) when volumes exist or flat chapter files otherwise. Use `--single-file` or `--merge-volume` for merged exports.
+- **Idempotent project & cache resume**: Re-running `sonook <file>` on the same source automatically resumes the existing project, reusing already-analyzed scripts, voice anchors, and verified/audited segment audio without reloading models unnecessarily.
+- **Hard vs. soft review gating**: Distinguishes genuine audio/content failures (missing/corrupted/silent/truncated/clipping/severe omission) from minor ASR homophone differences or short onomatopoeia so whole-book builds are not blocked by minor discrepancies, while still logging every item in `verify-report.json`. Pass `--strict-review` to block on any unapproved `needs_review` segment.
+- **External narrator reference voice**: Supports `--narrator-ref-audio <wav> --narrator-ref-text <text>` to bind a custom studio/human voice anchor directly.
+- **Resumable dual-source model downloads & workspace maintenance**: Added `sonook model download` (ModelScope / Hugging Face with resume), `sonook model remove`, and `sonook project delete`.
+- **Swift SDK Reader & Voice Studio APIs**: Added project summary, reader chapter/timeline loading, safe build cancellation/resume (`resumeBuild`), voice audition previews, card updates, and selective segment rebuilds.
+
+### Bug Fixes
+- **Fixed narrator timbre, pitch, and emotion drift across sentences**: Implemented a self-contained `VoxCPM2` runner in `ModelRuntime` with official OpenBMB Ultimate Cloning (`ref_continuation` using `ref_audio_path` + `ref_text`), CFM `temperature`/`cfg_value` controls, reference edge-silence trimming, cached reference encodings, and unified `SpeechRequestBuilder` across `SpeechKit` and `WorkflowExecutors` (omitting parenthesized `control_instruction` prefixes for narrator Ultimate Cloning).
+- **Fixed 9 unmapped LongRoPE weight warnings on VoxCPM2 load**: Mapped `inv_freq`, `long_factor`, and `short_factor` keys cleanly during weight sanitization.
+- **Fixed volume headings being misclassified as chapters**: Volume headers are now stored strictly as metadata (`volume_number`, `volume_title`) and excluded from chapter spans so chapter numbering never shifts and trailing chapters never read the next volume title aloud.
+- **Fixed LLM JSON truncation & character alias conflation**: Added expanded-budget balanced-JSON retry for truncated 9B outputs and hardened character profile prompts and alias sanitization against cross-species or paired-character conflation.
+
 ## 1.0.0 — Engine release baseline
 
 The first stable Sonook CLI and Swift SDK bring local audio production, quality review and offline distribution into one workflow. Engine SemVer, workspace schema v5 and .audiopack format v1 have independent version numbers.

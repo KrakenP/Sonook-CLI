@@ -44,7 +44,7 @@ Apple M5 Max, 64 GiB unified memory. RTF is synthesis time divided by generated 
 
 ## Install and make your first chapter
 
-Use an Apple Silicon Mac, macOS 14 or later and a full Xcode installation that provides Swift 6.3 or later and the Metal Toolchain. Run these commands from the root of a **1.0 release checkout**. SwiftPM fetches the pinned build dependencies on first build.
+Use an Apple Silicon Mac, macOS 14 or later and a full Xcode installation that provides Swift 6.3 or later and the Metal Toolchain. Run these commands from the root of a **release checkout**. SwiftPM fetches the pinned build dependencies on first build.
 
 ```sh
 git clone https://github.com/KrakenP/Sonook-CLI.git
@@ -77,21 +77,22 @@ sonook model register --id qwen3-asr --kind asr --provider qwen3-asr-mlx --path 
 sonook model list
 ```
 
-Pass any TXT, Markdown or EPUB file directly to `sonook`. It creates a `<title>_sonook/` folder right next to your text file, runs the local models with live five-stage progress, and saves an M4A audiobook (playable in any media player), timeline, character voice cards and verification report inside that folder.
+Pass any TXT, Markdown or EPUB file directly to `sonook`. It creates a `<title>_sonook/` folder right next to your text file (override with `--out <dir>`), automatically detects volume + chapter hierarchies, runs the local models with live five-stage progress, and exports per-chapter M4A files (grouped into ordered volume folders when volumes exist, or flat chapter files otherwise) alongside timelines, character voice cards and `verify-report.json`. Re-running the same command resumes the existing project and reuses cached analysis and audio.
 
 ```sh
 sonook Tests/AudioCoreTests/Fixtures/p0-unit-sample.txt
 ```
 
-You can also narrow chapters, choose `--format m4b` (for embedded chapter markers) or `wav`, or keep outputs inside the central `~/Sonook` workspace with `sonook build`:
+You can narrow chapters, switch to `--single-file` or `--merge-volume`, choose `--format m4b` or `wav`, enforce `--strict-review`, bind a custom narrator dry-voice reference (`--narrator-ref-audio` + `--narrator-ref-text`), or keep outputs inside `~/Sonook` with `sonook build`:
 
 ```sh
 book=Tests/AudioCoreTests/Fixtures/p0-unit-sample.txt
-sonook "$book" --chapters 1 --publish
+sonook "$book" --chapters 1-2 --publish
+sonook "$book" --single-file --format m4b
 sonook build "$book" --name "Ferry Bells" --chapters 1 --format m4b --publish
 ```
 
-On completion, `sonook` prints the output folder and file paths. If quality review blocks export, `verify-report.json` and the printed project/segment IDs let you listen and correct only the affected lines. Resume an interrupted job with `sonook job resume <job-id>`.
+On completion, `sonook` prints the output folder and exported file paths. Minor ASR discrepancies are recorded in `verify-report.json` for spot-checking without halting a full-book export (add `--strict-review` to block on any unapproved item), while genuine audio or severe text defects still block export with recovery commands.
 
 ### Work one stage at a time
 

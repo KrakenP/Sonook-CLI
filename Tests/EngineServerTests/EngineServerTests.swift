@@ -29,7 +29,7 @@ struct EngineServerTests {
             #expect(Set(json.keys) == ["status", "engine_version", "schema_version", "host_mode"])
             #expect(json["status"] as? String == "ok")
             #expect(json["host_mode"] as? String == "loopback")
-            #expect(json["engine_version"] as? String == "1.0.0")
+            #expect(json["engine_version"] as? String == "1.1.0")
             #expect(json["schema_version"] as? Int == 1)
         }
     }
