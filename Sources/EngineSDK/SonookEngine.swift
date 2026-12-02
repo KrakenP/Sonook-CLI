@@ -399,7 +399,13 @@ public final class SonookEngine: Sendable {
         }
         let executor = try makeExecutor(for: snap, onEvent: onEvent, progress: progress)
         let engine = WorkflowEngine(store: store, artifactStore: store, executor: executor)
-        let report = try await engine.run(jobID: jobID, progress: progress)
+        let report: WorkflowRunReport
+        do {
+            report = try await engine.run(jobID: jobID, progress: progress)
+        } catch {
+            await runtime.unloadAllIdle()
+            throw error
+        }
         await runtime.unloadAllIdle()
         return report
     }
@@ -424,7 +430,13 @@ public final class SonookEngine: Sendable {
         }
         let executor = try makeExecutor(for: snap, onEvent: onEvent, progress: progress, ignoreStopHook: clearStopHook)
         let engine = WorkflowEngine(store: store, artifactStore: store, executor: executor)
-        let report = try await engine.resume(jobID: jobID, progress: progress)
+        let report: WorkflowRunReport
+        do {
+            report = try await engine.resume(jobID: jobID, progress: progress)
+        } catch {
+            await runtime.unloadAllIdle()
+            throw error
+        }
         await runtime.unloadAllIdle()
         return report
     }

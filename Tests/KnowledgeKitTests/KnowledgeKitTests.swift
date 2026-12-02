@@ -5,6 +5,6 @@ import Testing
 @Suite("KnowledgeKit Bootstrap")
 struct KnowledgeKitBootstrapTests {
     @Test func infoReportsP4Version() {
-        #expect(KnowledgeKitInfo.version == "1.1.0")
+        #expect(KnowledgeKitInfo.version == "1.1.1")
     }
 }

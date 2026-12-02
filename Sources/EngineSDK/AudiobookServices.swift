@@ -193,8 +193,9 @@ extension SonookEngine {
         let initialCatalog = catalog
         let storeRef = store
         let cachedMap = cachedSummariesByChapterID
-        let analysisBatch: (CharacterVoiceCatalog, [ChapterAnalysisSummary]) =
-            try await runtime.withLLMLease(entry: llmEntry, priority: .background) { provider in
+        let analysisBatch: (CharacterVoiceCatalog, [ChapterAnalysisSummary])
+        do {
+            analysisBatch = try await runtime.withLLMLease(entry: llmEntry, priority: .background) { provider in
                 var rollingCatalog = initialCatalog
                 var rollingMemories = initialMemories
                 var batchSummaries: [ChapterAnalysisSummary] = []
@@ -318,6 +319,10 @@ extension SonookEngine {
                 let finalCatalog = rollingCatalog ?? CharacterVoiceCatalog(projectID: projectID, revision: 1, cards: [NarrativeAnalyzer.defaultNarratorCard()])
                 return (finalCatalog, batchSummaries)
             }
+        } catch {
+            await runtime.unloadAllIdle()
+            throw error
+        }
 
         await runtime.unloadAllIdle()
         if let peak = await runtime.measuredPeakBytes(for: llmEntry.modelID) {

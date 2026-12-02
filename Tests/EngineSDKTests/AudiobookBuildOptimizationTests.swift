@@ -293,4 +293,33 @@ struct AudiobookBuildOptimizationTests {
         )
         #expect(SonookEngine.isHardBlockingSegment(segment: sfxSeg, assetIntact: true, audit: sfxAudit) == false)
     }
+
+    @Test("resumeProjectBuild resumes a project without a generation job and exports cached audio")
+    func resumeProjectBuildWithoutExistingJob() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sonook-resume-proj-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let engine = try SonookEngine(workspaceRoot: root)
+        try await registerDummyModels(in: engine, root: root)
+
+        let sourceURL = root.appendingPathComponent("断点续跑测试.txt")
+        try Data("第一章 起程\n夜雨落瓦。\n\n第二章 渡江\n江面起雾。\n".utf8).write(to: sourceURL)
+
+        let proj = try await engine.createProject(name: "断点续跑测试")
+        let imported = try await engine.importBook(projectID: proj.projectID, fileURL: sourceURL)
+        for (ch, text) in zip(imported.chapters, ["夜雨落瓦。", "江面起雾。"]) {
+            try await seedCompletedChapter(engine: engine, projectID: proj.projectID, chapter: ch, text: text, status: .verified)
+        }
+        // Confirm no generation job exists yet (simulating resume straight from project state).
+        #expect(try await engine.listJobs(projectID: proj.projectID).isEmpty)
+
+        let report = try await engine.resumeProjectBuild(projectID: proj.projectID, format: .wav)
+        #expect(report.projectID == proj.projectID)
+        #expect(report.status == .completed)
+        #expect(report.resumedExistingProject == true)
+        #expect(report.chapterCount == 2)
+        let exportPath = try #require(report.export?.outputPath)
+        #expect(FileManager.default.fileExists(atPath: exportPath))
+    }
 }

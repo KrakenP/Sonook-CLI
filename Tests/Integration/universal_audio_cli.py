@@ -26,7 +26,7 @@ def exercise(binary, root):
         help_text = subprocess.run([binary, *args], env=dict(os.environ, SONOOK_WORKSPACE=str(workspace)),
                                    capture_output=True, text=True, check=True)
         assert "sonook podcast plan" in help_text.stderr + help_text.stdout and not workspace.exists()
-    assert command("version") == {"engine_version": "1.1.0", "project": "Sonook", "schema_version": 1}
+    assert command("version") == {"engine_version": "1.1.1", "project": "Sonook", "schema_version": 1}
     assert not workspace.exists()
     project = command("project", "create", "--name", "Studio")["project_id"]
 

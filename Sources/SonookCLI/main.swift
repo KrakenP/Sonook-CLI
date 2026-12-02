@@ -214,7 +214,7 @@ struct SonookCLI {
           sonook server pair-code [--scopes <csv>] [--ttl <seconds>] [--workspace <dir>] [--json]
           sonook server devices [--workspace <dir>] [--json]
           sonook server revoke <device-id> [--workspace <dir>] [--json]
-          sonook serve [--host 127.0.0.1] [--port 8765] [--allow-lan] [--ready-file <path>]
+          sonook serve [--host 127.0.0.1] [--port 8765] [--allow-lan] [--tls-p12 <file>] [--tls-password <pw>] [--ready-file <path>]
                        [--llm-context] [--llm <id>] [--workspace <dir>] [--json]
 
           sonook job submit --project <id> --workflow fake-demo|chapter-mlx ... [--run] [--workspace <dir>] [--json]

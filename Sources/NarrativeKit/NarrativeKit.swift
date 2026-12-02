@@ -141,9 +141,9 @@ public enum NarrativeAnalyzer: Sendable {
                                                    text: chapterText, priorMemory: memoryPrompt)
         let profiles: ChapterProfiles
         let firstProfileJSON = try await generate(profilePrompt, tokens: 4096)
-        do {
-            profiles = try decodeObject(firstProfileJSON)
-        } catch {
+        if let first: ChapterProfiles = try? decodeObject(firstProfileJSON) {
+            profiles = first
+        } else {
             stderrLog("[Narrative] ch\(chapterNumber) profile JSON decode failed (chars=\(firstProfileJSON.count)); retrying with 8192 tokens...")
             let retryPrompt = "请保持每个字段描述简明扼要，避免冗长重复，确保输出单个完整闭合的合法 JSON 对象：\n\n" + profilePrompt
             let retryProfileJSON = try await generate(retryPrompt, tokens: 8192, temperature: 0.25,
@@ -155,7 +155,26 @@ public enum NarrativeAnalyzer: Sendable {
                 let compactPrompt = "请输出极简合法 JSON（coreference_notes 不超过 60 字，每个角色只保留必要字段，evidence_excerpts 至多 1 条，不要重复列举，确保以 `}` 正常闭合）：\n\n" + profilePrompt
                 let compactProfileJSON = try await generate(compactPrompt, tokens: 4096, temperature: 0.35,
                                                             repetitionPenalty: 1.2, seedOffset: 2)
-                profiles = try decodeObject(compactProfileJSON)
+                if let third: ChapterProfiles = try? decodeObject(compactProfileJSON) {
+                    profiles = third
+                } else if let salvaged = Self.recoverPartialProfiles(from: [retryProfileJSON, firstProfileJSON, compactProfileJSON]) {
+                    stderrLog("[Narrative] ch\(chapterNumber) salvaged \(salvaged.characters.count) character profile(s) from partial model JSON")
+                    profiles = salvaged
+                } else if chapterText.count > 2400,
+                          let chunked = try await Self.extractProfilesInChunks(
+                              cards: profileCards,
+                              chapter: chapterNumber,
+                              text: chapterText,
+                              priorMemory: memoryPrompt,
+                              generate: generate,
+                              stderrLog: stderrLog
+                          ) {
+                    stderrLog("[Narrative] ch\(chapterNumber) recovered \(chunked.characters.count) character profile(s) via chunked extraction")
+                    profiles = chunked
+                } else {
+                    stderrLog("[Narrative] ch\(chapterNumber) profile JSON failed after all retries; falling back to existing catalog (\(catalog.cards.count) card(s))")
+                    profiles = ChapterProfiles(characters: [])
+                }
             }
         }
         let stages = try profiles.apply(to: &catalog, chapter: chapterNumber, text: chapterText)
@@ -293,12 +312,200 @@ public enum NarrativeAnalyzer: Sendable {
         }
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try decoder.decode(T.self, from: Data(text[start...end].utf8))
+        let slice = String(text[start...end])
+        if let direct = try? decoder.decode(T.self, from: Data(slice.utf8)) {
+            return direct
+        }
+        let repaired = sanitizeMalformedJSON(slice)
+        return try decoder.decode(T.self, from: Data(repaired.utf8))
+    }
+
+    /// Repairs minor LLM JSON formatting glitches (raw control characters inside strings and trailing commas)
+    /// while leaving truncated/unclosed objects untouched so full-budget retries still trigger normally.
+    static func sanitizeMalformedJSON(_ raw: String) -> String {
+        var escaped = ""
+        escaped.reserveCapacity(raw.count + 16)
+        var inString = false
+        var isEscaped = false
+        for ch in raw {
+            if inString {
+                if isEscaped {
+                    escaped.append(ch)
+                    isEscaped = false
+                } else if ch == "\\" {
+                    escaped.append(ch)
+                    isEscaped = true
+                } else if ch == "\"" {
+                    escaped.append(ch)
+                    inString = false
+                } else if ch == "\n" {
+                    escaped.append("\\n")
+                } else if ch == "\r" {
+                    escaped.append("\\r")
+                } else if ch == "\t" {
+                    escaped.append("\\t")
+                } else {
+                    escaped.append(ch)
+                }
+            } else {
+                if ch == "\"" { inString = true }
+                escaped.append(ch)
+            }
+        }
+        return escaped.replacingOccurrences(of: #",\s*([}\]])"#, with: "$1", options: .regularExpression)
+    }
+
+    /// Salvages complete character profile objects from truncated or partially malformed LLM responses.
+    static func recoverPartialProfiles(from candidates: [String]) -> ChapterProfiles? {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        var bestProfiles: [ChapterProfiles.Profile] = []
+        var bestSummary: String?
+
+        for raw in candidates {
+            var text = raw[...]
+            if let open = text.range(of: "<think>"), let close = text[open.upperBound...].range(of: "</think>") {
+                text = text[close.upperBound...]
+            }
+            if bestSummary == nil,
+               let match = String(text).range(of: #""chapter_summary"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)""#, options: .regularExpression) {
+                let snippet = "{\(String(text)[match])}"
+                if let parsed = try? decoder.decode([String: String].self, from: Data(sanitizeMalformedJSON(snippet).utf8)),
+                   let summary = parsed["chapter_summary"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !summary.isEmpty {
+                    bestSummary = summary
+                }
+            }
+            guard let charsKey = text.range(of: #""characters"\s*:\s*\["#, options: .regularExpression) else {
+                continue
+            }
+            var cursor = charsKey.upperBound
+            var recovered: [ChapterProfiles.Profile] = []
+            while cursor < text.endIndex {
+                let ch = text[cursor]
+                if ch == "]" { break }
+                if ch == "{" {
+                    var depth = 0
+                    var inString = false
+                    var isEscaped = false
+                    var scan = cursor
+                    var endIdx: String.Index?
+                    while scan < text.endIndex {
+                        let c = text[scan]
+                        if inString {
+                            if isEscaped {
+                                isEscaped = false
+                            } else if c == "\\" {
+                                isEscaped = true
+                            } else if c == "\"" {
+                                inString = false
+                            }
+                        } else {
+                            if c == "\"" {
+                                inString = true
+                            } else if c == "{" {
+                                depth += 1
+                            } else if c == "}" {
+                                depth -= 1
+                                if depth == 0 {
+                                    endIdx = scan
+                                    break
+                                }
+                            }
+                        }
+                        scan = text.index(after: scan)
+                    }
+                    guard let objEnd = endIdx else { break }
+                    let objStr = sanitizeMalformedJSON(String(text[cursor...objEnd]))
+                    if let profile = try? decoder.decode(ChapterProfiles.Profile.self, from: Data(objStr.utf8)),
+                       !profile.canonicalName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        recovered.append(profile)
+                    }
+                    cursor = text.index(after: objEnd)
+                    continue
+                }
+                cursor = text.index(after: cursor)
+            }
+            if recovered.count > bestProfiles.count {
+                bestProfiles = recovered
+            }
+        }
+        guard !bestProfiles.isEmpty else { return nil }
+        return ChapterProfiles(characters: bestProfiles, deliveryStageChanges: nil, chapterSummary: bestSummary, openThreads: nil)
+    }
+
+    private static func extractProfilesInChunks(
+        cards: [CharacterVoiceCard],
+        chapter: Int,
+        text: String,
+        priorMemory: String,
+        generate: (_ prompt: String, _ tokens: Int, _ temperature: Double, _ repetitionPenalty: Double?, _ seedOffset: UInt64) async throws -> String,
+        stderrLog: @Sendable (String) -> Void
+    ) async throws -> ChapterProfiles? {
+        let lines = text.components(separatedBy: "\n")
+        guard lines.count >= 2 else { return nil }
+        let midpoint = text.count / 2
+        var splitIndex = lines.count / 2
+        var acc = 0
+        for (i, line) in lines.enumerated() {
+            acc += line.count + 1
+            if acc >= midpoint {
+                splitIndex = max(1, min(lines.count - 1, i + 1))
+                break
+            }
+        }
+        let halves = [
+            lines[..<splitIndex].joined(separator: "\n"),
+            lines[splitIndex...].joined(separator: "\n")
+        ]
+        var mergedProfiles: [ChapterProfiles.Profile] = []
+        var summaries: [String] = []
+        for (idx, chunk) in halves.enumerated() where !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            try Task.checkCancellation()
+            let chunkPrompt = "请仅针对以下章节节选（第\(idx + 1)/2段）输出极简合法 JSON（coreference_notes 不超过 40 字，每个角色只保留必要字段，确保完整闭合）：\n\n"
+                + ChapterProfiles.prompt(cards: cards, chapter: chapter, text: chunk, priorMemory: priorMemory)
+            let raw: String
+            do {
+                raw = try await generate(chunkPrompt, 2048, 0.2, 1.15, UInt64(10 + idx))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch ProviderCapabilityError.cancelled {
+                throw ProviderCapabilityError.cancelled
+            } catch {
+                stderrLog("[Narrative] ch\(chapter) chunk \(idx + 1)/2 generation failed: \(error.localizedDescription)")
+                continue
+            }
+            if let decoded: ChapterProfiles = try? decodeObject(raw) {
+                mergedProfiles.append(contentsOf: decoded.characters)
+                if let s = decoded.chapterSummary, !s.isEmpty { summaries.append(s) }
+            } else if let salvaged = recoverPartialProfiles(from: [raw]) {
+                mergedProfiles.append(contentsOf: salvaged.characters)
+                if let s = salvaged.chapterSummary, !s.isEmpty { summaries.append(s) }
+            } else {
+                stderrLog("[Narrative] ch\(chapter) chunk \(idx + 1)/2 profile extraction also returned invalid JSON")
+            }
+        }
+        guard !mergedProfiles.isEmpty else { return nil }
+        return ChapterProfiles(
+            characters: mergedProfiles,
+            deliveryStageChanges: nil,
+            chapterSummary: summaries.isEmpty ? nil : summaries.joined(separator: " "),
+            openThreads: nil
+        )
     }
 }
 
-public enum NarrativeError: Error, Sendable {
+public enum NarrativeError: Error, LocalizedError, Sendable {
     case inconsistentInput, invalidModelJSON
+
+    public var errorDescription: String? {
+        switch self {
+        case .inconsistentInput:
+            return "章节分析输入参数不一致，请重新导入后重试。"
+        case .invalidModelJSON:
+            return "本地分析模型返回的结构化数据格式异常，可点击重试或从断点继续。"
+        }
+    }
 }
 
 private struct AttributionPayload: Decodable {

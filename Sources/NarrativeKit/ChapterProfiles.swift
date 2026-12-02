@@ -76,6 +76,18 @@ struct ChapterProfiles: Decodable {
     let chapterSummary: String?
     let openThreads: [String]?
 
+    init(
+        characters: [Profile],
+        deliveryStageChanges: [Change]? = nil,
+        chapterSummary: String? = nil,
+        openThreads: [String]? = nil
+    ) {
+        self.characters = characters
+        self.deliveryStageChanges = deliveryStageChanges
+        self.chapterSummary = chapterSummary
+        self.openThreads = openThreads
+    }
+
     func apply(to catalog: inout CharacterVoiceCatalog, chapter: Int, text: String) throws -> [String: [VoiceDeliveryStage]] {
         var nextID = 1
         for profile in characters {
@@ -103,7 +115,27 @@ struct ChapterProfiles: Decodable {
                                           personaSummary: profile.personaSummary ?? "", speechHabits: profile.speechHabits ?? [],
                                           evidenceExcerpts: profile.evidenceExcerpts ?? [], voiceDesignPrompt: profile.voiceDesignPrompt ?? "",
                                           providerBindings: bindings, locked: true)
-            catalog = try catalog.merging(incomingCards: [card])
+            do {
+                catalog = try catalog.merging(incomingCards: [card])
+            } catch VoiceCatalogError.ambiguousCharacter {
+                // Retry without conflicting aliases so one noisy alias never aborts an entire chapter.
+                let disambiguated = CharacterVoiceCard(
+                    characterID: matched?.characterID ?? String(format: "char_%03ld", nextID),
+                    canonicalName: name,
+                    aliases: [],
+                    gender: profile.gender ?? "",
+                    ageBand: profile.ageBand ?? "",
+                    personaSummary: profile.personaSummary ?? "",
+                    speechHabits: profile.speechHabits ?? [],
+                    evidenceExcerpts: profile.evidenceExcerpts ?? [],
+                    voiceDesignPrompt: profile.voiceDesignPrompt ?? "",
+                    providerBindings: bindings,
+                    locked: true
+                )
+                if let merged = try? catalog.merging(incomingCards: [disambiguated]) {
+                    catalog = merged
+                }
+            }
         }
         var proposals = [String: [VoiceDeliveryStage]]()
         var cards = catalog.cards
@@ -169,6 +201,17 @@ struct ChapterProfiles: Decodable {
 
         var cleaned: [String] = []
         var seen = Set<String>([canonicalName])
+        var distinctOwnersForNewCard = Set<String>()
+        if matchedCharacterID == nil {
+            for raw in rawAliases {
+                let candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: #"[（(][^）)]*[）)]$"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if let owner = catalog.resolveCharacter(namedOrAliased: candidate), owner.characterID != "char_narrator" {
+                    distinctOwnersForNewCard.insert(owner.characterID)
+                }
+            }
+        }
 
         for raw in rawAliases {
             var alias = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -186,6 +229,7 @@ struct ChapterProfiles: Decodable {
             if let owner = catalog.resolveCharacter(namedOrAliased: alias) {
                 if owner.characterID == "char_narrator" { continue }
                 if let matchedCharacterID, owner.characterID != matchedCharacterID { continue }
+                if matchedCharacterID == nil && distinctOwnersForNewCard.count > 1 { continue }
             }
 
             // Guard against cross-species conflation (e.g., a cat card absorbing "小长虫" / "小青蛇").

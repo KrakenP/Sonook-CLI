@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.1.1 — Resilient Long-Chapter Analysis, Full-Stage Resume & LAN TLS
+
+This patch release eliminates whole-book analysis aborts caused by malformed or truncated LLM JSON on long chapters, adds full-stage project checkpoint resume to `EngineSDK`, ensures GPU model memory is always released on failure/cancellation, and enables automatic self-signed TLS for LAN sync servers.
+
+### Highlights & New Features
+- **Full-stage project resume API (`SonookEngine.resumeProjectBuild`)**: Resumes any interrupted audiobook project across chapter analysis, TTS/ASR synthesis, and export—reusing all completed chapter scripts, timbre anchors, and verified audio assets even when analysis stopped before a generation job was created.
+- **Automatic workspace LAN TLS (`sonook serve --allow-lan`)**: Automatically generates and reuses an owner-only self-signed PKCS#12 TLS identity under `<workspace>/.tls/` (or loads a user-supplied `--tls-p12` / `--tls-password`), outputting the leaf certificate SHA-256 fingerprint in both `sonook serve` and `sonook server pair-code`.
+
+### Bug Fixes
+- **Fixed whole-book parsing aborting on long chapters (`NarrativeError.invalidModelJSON`)**: Added JSON formatting repair (unescaped newlines/tabs in strings and trailing commas), partial character-profile salvage from truncated outputs, two-half chunked extraction for long chapters, and graceful fallback to the existing character catalog so a single noisy chapter never aborts an entire book.
+- **Fixed potential character alias merge collisions (`VoiceCatalogError.ambiguousCharacter`)**: Hardened alias sanitization and catalog merging so conflicting aliases emitted by local LLMs no longer crash chapter analysis.
+- **Fixed GPU/unified memory staying resident after failed or cancelled runs**: `analyzeChapters`, `runJob`, and `resumeJob` now always unload idle models on thrown errors or cancellation instead of leaving ~4–5 GB of weights pinned in memory.
+- **Readable localized narrative error descriptions**: `NarrativeError` now conforms to `LocalizedError` with clear user-facing recovery messages.
+
+### Upgrade & Compatibility
+- Upgrade locally with `git pull && bash scripts/install.sh` (verify with `sonook --version`).
+- Fully backward-compatible with v1.1.0 SQLite workspaces, existing analyzed chapters, cached audio assets, and `.audiopack` v1 releases; no migration required.
+
+### Full Changelog
+- https://github.com/KrakenP/Sonook-CLI/compare/v1.1.0...v1.1.1
+
 ## 1.1.0 — Steady VoxCPM2 Narration & Upgraded One-Command Workflow
 
 This release fixes sentence-to-sentence narrator timbre/emotion drift in VoxCPM2 synthesis and upgrades the single-command `sonook <file>` workflow for multi-volume, long-form audiobooks.

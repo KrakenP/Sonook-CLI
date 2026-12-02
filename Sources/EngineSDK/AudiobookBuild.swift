@@ -700,6 +700,155 @@ extension SonookEngine {
             characterCount: characterCount, resumedExistingProject: true)
     }
 
+    /// Resumes an existing audiobook project across all stages (chapter analysis, TTS/ASR generation, and export),
+    /// reusing all completed chapter scripts, timbre anchors, and verified audio assets.
+    public func resumeProjectBuild(
+        projectID: String,
+        format: ExportFormat = .m4a,
+        chapterSpec: String? = nil,
+        strictReview: Bool = false,
+        maxRepairRounds: Int = 2,
+        seed: UInt64 = 42,
+        progress: @escaping @Sendable (String) -> Void = { _ in },
+        onEvent: (@Sendable (BuildProgressEvent) -> Void)? = nil,
+        onJobCreated: (@Sendable (_ projectID: String, _ jobID: String) -> Void)? = nil
+    ) async throws -> AudiobookBuildReport {
+        try Task.checkCancellation()
+        guard try await store.project(id: projectID) != nil else {
+            throw EngineSDKError.projectNotFound(projectID)
+        }
+        let allChapters = try productionChapters(projectID: projectID)
+        guard !allChapters.isEmpty else {
+            throw EngineSDKError.sourceNotImported(projectID)
+        }
+        let selected = try ChapterSelection.select(from: allChapters, spec: chapterSpec)
+        let llm = try await buildModel(.llm)
+        let audition = try await buildModel(.tts, preferring: "voice-design")
+        let tts = try await buildModel(.tts, preferring: "voxcpm2")
+        let asr = try await buildModel(.asr)
+
+        @Sendable func emit(_ event: BuildProgressEvent) {
+            progress(event.message)
+            onEvent?(event)
+        }
+
+        emit(.init(stage: .analyzing, message: "正在核对章节分析缓存，从上次断点继续"))
+        let analysis = try await analyzeChapters(
+            projectID: projectID,
+            chapterSpec: chapterSpec,
+            llmModelID: llm,
+            seed: seed,
+            skipExistingScripts: true,
+            progress: progress,
+            onEvent: emit
+        )
+        try Task.checkCancellation()
+
+        let mainTTSEntry = try await resolveModelEntry(explicitID: tts, kind: .tts, preferProviderContaining: "voxcpm2")
+        let canReuseGeneration = try await allSelectedSegmentsReusable(
+            projectID: projectID,
+            selectedChapters: selected,
+            mainTTSEntry: mainTTSEntry
+        )
+
+        let jobID: String
+        let jobStatus: JobStatus
+        if canReuseGeneration {
+            let latestJob = try await store.listJobs(projectID: projectID).last
+            jobID = latestJob?.jobID ?? "cached"
+            jobStatus = .completed
+            emit(.init(stage: .synthesizing, message: "已复用全部 \(selected.count) 章音频合成缓存（跳过 TTS/ASR）"))
+        } else if let reusableJob = try await findResumableAudiobookJob(projectID: projectID, chapterIDs: selected.map(\.chapterID)) {
+            jobID = reusableJob.jobID
+            onJobCreated?(projectID, jobID)
+            emit(.init(stage: .synthesizing, message: "正在从上次合成检查点继续"))
+            let generation = try await withTaskCancellationHandler {
+                try await resumeJob(jobID: jobID, progress: progress, onEvent: emit)
+            } onCancel: {
+                Task { _ = try? await self.cancelJob(jobID: jobID) }
+            }
+            try Task.checkCancellation()
+            jobStatus = generation.cancelled ? .cancelled : generation.finalStatus
+        } else {
+            let job = try await submitAudiobookGenerateJob(
+                projectID: projectID,
+                chapterSpec: chapterSpec,
+                auditionTTSModelID: audition,
+                mainTTSModelID: tts,
+                asrModelID: asr,
+                seed: seed,
+                maxRepairRounds: maxRepairRounds
+            )
+            jobID = job.job.jobID
+            jobStatus = try await runBuildJob(job.job, onJobCreated: onJobCreated, progress: progress, onEvent: emit)
+        }
+
+        emit(.init(stage: .synthesizing, message: "正在核验片段与音频文件"))
+        let verification = try await verifyProject(projectID: projectID, chapterSpec: chapterSpec)
+        try Task.checkCancellation()
+
+        let finished = jobStatus == .completed || jobStatus == .needsReview
+        let allowSoftReview = !strictReview
+        let gatePassed = allowSoftReview ? verification.softExportReady : verification.exportReady
+        let effectiveBlocking = allowSoftReview ? verification.hardBlockingSegmentIDs : verification.blockingSegmentIDs
+
+        let export: BookExportReport?
+        if finished && gatePassed {
+            emit(.init(stage: .exporting, message: "正在导出 \(format.rawValue.uppercased())"))
+            try Task.checkCancellation()
+            export = try await exportBook(
+                projectID: projectID,
+                format: format,
+                chapterSpec: chapterSpec,
+                allowSoftReview: allowSoftReview,
+                progress: progress
+            )
+            emit(.init(stage: .exporting, completed: 1, total: 1, message: "已完成导出"))
+        } else {
+            export = nil
+        }
+
+        let guidance = buildRecoveryGuidance(
+            projectID: projectID,
+            jobID: jobID,
+            chapterSpec: chapterSpec,
+            finished: finished,
+            exportReady: gatePassed
+        )
+        return AudiobookBuildReport(
+            projectID: projectID,
+            jobID: jobID,
+            status: finished ? (export == nil ? .needsReview : .completed) : jobStatus,
+            blockingSegmentIDs: effectiveBlocking,
+            softReviewSegmentIDs: verification.softReviewSegmentIDs.isEmpty ? nil : verification.softReviewSegmentIDs,
+            guidance: guidance,
+            export: export,
+            exports: export.map { [$0] },
+            publication: nil,
+            outputDirectory: export.map { URL(fileURLWithPath: $0.outputPath).deletingLastPathComponent().path },
+            charactersPath: nil,
+            verifyReportPath: nil,
+            chapterCount: analysis.chapters.count,
+            characterCount: analysis.characterCount,
+            resumedExistingProject: true
+        )
+    }
+
+    private func findResumableAudiobookJob(projectID: String, chapterIDs: [String]) async throws -> JobRecord? {
+        let resumableStatuses: Set<JobStatus> = [.cancelled, .failed, .pending, .paused]
+        let jobs = try await store.listJobs(projectID: projectID).reversed()
+        let decoder = JSONDecoder()
+        for job in jobs where job.workflowKind == "audiobook-mlx" && resumableStatuses.contains(job.status) {
+            guard let data = job.configJSON.data(using: .utf8),
+                  let cfg = try? decoder.decode(AudiobookMLXJobConfig.self, from: data),
+                  cfg.chapterIDs == chapterIDs else {
+                continue
+            }
+            return job
+        }
+        return nil
+    }
+
     private func buildRecoveryGuidance(projectID: String, jobID: String, chapterSpec: String?, finished: Bool,
                                        exportReady: Bool) -> [String] {
         func quoted(_ value: String) -> String {

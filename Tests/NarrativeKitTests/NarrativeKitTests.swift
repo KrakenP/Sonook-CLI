@@ -269,3 +269,90 @@ actor RetryingLLM: LLMProvider {
     #expect(!bailiff.aliases.contains("白面鬼差"))
     #expect(!bailiff.aliases.contains("白面"))
 }
+
+actor AlwaysBrokenProfileLLM: LLMProvider {
+    let capabilities = LLMCapabilities(parameters: [
+        "temperature": .anyValue, "seed": .anyValue, "enable_thinking": .anyValue,
+        "max_tokens": .anyValue, "system_prompt": .anyValue, "repetition_penalty": .anyValue
+    ])
+    private(set) var isLoaded = true
+    let profileReply: String
+    let attributionReply: String
+
+    init(profileReply: String, attributionReply: String) {
+        self.profileReply = profileReply
+        self.attributionReply = attributionReply
+    }
+
+    func load() { isLoaded = true }
+    func unload() { isLoaded = false }
+    func generateAccepted(prompt: String, parameters: AcceptedParameters) -> LLMResponse {
+        let reply = prompt.contains("coreference_notes") ? profileReply : attributionReply
+        return .init(text: reply, metrics: .init(providerID: "test", modelID: "fake", modelRevision: "1", inferenceDurationMs: 1))
+    }
+}
+
+@Test func profileExtractionSalvagesTruncatedJSONAndFallsBackGracefully() async throws {
+    let units = [
+        NarrativeUnitInput(index: 0, segmentID: "s0", sourceText: "“还不退下！”", spokenText: "还不退下！", isQuotedDialogue: true)
+    ]
+
+    // 1. All 3 attempts truncated -> salvages complete character object before truncation instead of aborting chapter.
+    let truncatedLLM = AlwaysBrokenProfileLLM(
+        profileReply: #"{"coreference_notes":"长章","chapter_summary":"恶蛟破井","characters":[{"canonical_name":"玄鳞","voice_design_prompt":"低沉威严"},{"canonical_name":"残缺"#,
+        attributionReply: #"{"attributions":[{"index":0,"speaker":"玄鳞","confidence":0.92,"evidence":"玄鳞怒吼"}]}"#
+    )
+    let salvagedOut = try await NarrativeAnalyzer.analyzeChapter(
+        projectID: "p_salvage", chapterNumber: 13, chapterText: "玄鳞怒吼：“还不退下！”",
+        units: units, existingCatalog: nil, llmProvider: truncatedLLM, seed: 42
+    )
+    #expect(salvagedOut.catalog.resolveCharacter(namedOrAliased: "玄鳞") != nil)
+    #expect(salvagedOut.attributions[0].speakerID == salvagedOut.catalog.resolveCharacter(namedOrAliased: "玄鳞")?.characterID)
+    #expect(salvagedOut.chapterMemory?.summary == "恶蛟破井")
+
+    // 2. All profile attempts return totally unparseable text -> falls back to existing catalog without throwing.
+    let existing = CharacterVoiceCatalog(projectID: "p_fallback", cards: [
+        NarrativeAnalyzer.defaultNarratorCard(),
+        .init(characterID: "char_001", canonicalName: "顾清明", voiceDesignPrompt: "温润")
+    ])
+    let garbageLLM = AlwaysBrokenProfileLLM(
+        profileReply: "这里没有任何JSON结构，纯文本乱输出",
+        attributionReply: #"{"attributions":[{"index":0,"speaker":"顾清明","confidence":0.95,"evidence":"沿用已有角色"}]}"#
+    )
+    let fallbackOut = try await NarrativeAnalyzer.analyzeChapter(
+        projectID: "p_fallback", chapterNumber: 13, chapterText: "顾清明道：“还不退下！”",
+        units: units, existingCatalog: existing, llmProvider: garbageLLM, seed: 42
+    )
+    #expect(fallbackOut.catalog.resolveCharacter(namedOrAliased: "顾清明") != nil)
+    #expect(fallbackOut.attributions[0].speakerID == "char_001")
+
+    // 3. Trailing comma & raw newline inside JSON string -> repaired on first try.
+    let dirtyJSON = """
+    {"coreference_notes":"第一行
+    第二行","characters":[{"canonical_name":"周半城","voice_design_prompt":"沧桑",},],}
+    """
+    let dirtyLLM = RecordingLLM(dirtyJSON, attribution: #"{"attributions":[{"index":0,"speaker":"周半城","confidence":0.9,"evidence":"说话"}]}"#)
+    let dirtyOut = try await NarrativeAnalyzer.analyzeChapter(
+        projectID: "p_dirty", chapterNumber: 1, chapterText: "周半城道：“还不退下！”",
+        units: units, existingCatalog: nil, llmProvider: dirtyLLM, seed: 42
+    )
+    #expect(dirtyOut.catalog.resolveCharacter(namedOrAliased: "周半城") != nil)
+    #expect(await dirtyLLM.requests.count == 2)
+
+    // 4. Conflicting aliases across two existing cards never throw ambiguousCharacter.
+    let multiCatalog = CharacterVoiceCatalog(projectID: "p_ambig", cards: [
+        NarrativeAnalyzer.defaultNarratorCard(),
+        .init(characterID: "char_001", canonicalName: "青面鬼差", aliases: ["青面"]),
+        .init(characterID: "char_002", canonicalName: "阴兵", aliases: ["鬼差"])
+    ])
+    let conflictLLM = RecordingLLM(
+        #"{"coreference_notes":"","characters":[{"canonical_name":"黑甲校尉","aliases":["青面","鬼差"],"voice_design_prompt":"冷冽"}]}"#,
+        attribution: #"{"attributions":[{"index":0,"speaker":"黑甲校尉","confidence":0.9,"evidence":"出场"}]}"#
+    )
+    let conflictOut = try await NarrativeAnalyzer.analyzeChapter(
+        projectID: "p_ambig", chapterNumber: 2, chapterText: "黑甲校尉道：“还不退下！”",
+        units: units, existingCatalog: multiCatalog, llmProvider: conflictLLM, seed: 42
+    )
+    #expect(conflictOut.catalog.resolveCharacter(namedOrAliased: "黑甲校尉") != nil)
+    #expect(NarrativeError.invalidModelJSON.localizedDescription.contains("重试"))
+}

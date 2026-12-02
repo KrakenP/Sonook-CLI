@@ -20,6 +20,56 @@ struct EngineServerTests {
         }
     }
 
+    @Test func selfSignedWorkspaceTLSIdentityAndLiveHandshake() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SonookTLSTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let first = try ServerTLSIdentityLoader.ensureWorkspaceSelfSignedIdentity(workspaceRoot: root)
+        #expect(first.certificateSHA256.count == 64)
+        #expect(ServerTLSIdentityLoader.savedWorkspaceFingerprint(workspaceRoot: root) == first.certificateSHA256)
+
+        // Subsequent reload into a fresh ephemeral keychain must still complete a live TLS handshake without ACL prompts.
+        let reloaded = try ServerTLSIdentityLoader.ensureWorkspaceSelfSignedIdentity(workspaceRoot: root)
+        #expect(reloaded.certificateSHA256 == first.certificateSHA256)
+
+        let deps = HTTPFixture.dependencies(store: MemoryStores(), root: root, bus: ServerEventBus())
+        let server = SonookHTTPServer(
+            config: ServerConfig(host: "127.0.0.1", port: 0, allowLAN: true, tlsIdentity: reloaded.secIdentity),
+            dependencies: deps
+        )
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        final class PinDelegate: NSObject, URLSessionDelegate, Sendable {
+            let expected: String
+            init(_ expected: String) { self.expected = expected }
+            func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                            completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+                guard let trust = challenge.protectionSpace.serverTrust,
+                      let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+                      let leaf = chain.first else {
+                    completionHandler(.cancelAuthenticationChallenge, nil)
+                    return
+                }
+                let actual = SHA256.hash(data: SecCertificateCopyData(leaf) as Data)
+                    .map { String(format: "%02x", $0) }.joined()
+                if actual == expected {
+                    completionHandler(.useCredential, URLCredential(trust: trust))
+                } else {
+                    completionHandler(.cancelAuthenticationChallenge, nil)
+                }
+            }
+        }
+        let session = URLSession(configuration: .ephemeral, delegate: PinDelegate(reloaded.certificateSHA256), delegateQueue: nil)
+        let (data, response) = try await session.data(from: URL(string: "https://127.0.0.1:\(port)/v1/health")!)
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+        let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(json["status"] as? String == "ok")
+        await server.stop()
+    }
+
     @Test(arguments: ["127.0.0.1", "localhost", "::1"])
     func minimalHealth(host: String) async throws {
         try await HTTPFixture.run(host: host) { fixture in
@@ -29,7 +79,7 @@ struct EngineServerTests {
             #expect(Set(json.keys) == ["status", "engine_version", "schema_version", "host_mode"])
             #expect(json["status"] as? String == "ok")
             #expect(json["host_mode"] as? String == "loopback")
-            #expect(json["engine_version"] as? String == "1.1.0")
+            #expect(json["engine_version"] as? String == "1.1.1")
             #expect(json["schema_version"] as? Int == 1)
         }
     }

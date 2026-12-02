@@ -42,13 +42,13 @@ def exercise(source, root):
         if not bundle.name.endswith("Tests.bundle"):
             assert (installed.parent / bundle.name).is_dir()
     for alias in ("--version", "-v", "version"):
-        assert run(installed, alias).strip() == "1.1.0"
+        assert run(installed, alias).strip() == "1.1.1"
         assert json.loads(run(installed, alias, "--json")) == {
-            "engine_version": "1.1.0", "project": "Sonook", "schema_version": 1
+            "engine_version": "1.1.1", "project": "Sonook", "schema_version": 1
         }
     assert not workspace.exists()
     doctor = json.loads(run(installed, "doctor", "--workspace", workspace, "--json"))
-    assert doctor["engine_version"] == "1.1.0" and Path(doctor["workspace_path"]).resolve() == workspace
+    assert doctor["engine_version"] == "1.1.1" and Path(doctor["workspace_path"]).resolve() == workspace
     assert (workspace / "sonook.sqlite").is_file()
     marker = workspace / "keep.txt"
     marker.write_text("preserve")

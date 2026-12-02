@@ -76,12 +76,16 @@ extension SonookCLI {
                 let schema_version: Int
                 let challenge_id, code, expires_at: String
                 let scopes: [AuthScope]
+                let tls_sha256: String?
             }
+            let tlsFingerprint = ServerTLSIdentityLoader.savedWorkspaceFingerprint(workspaceRoot: resolveWorkspaceURL(from: args))
             if jsonMode {
                 try printJSON(PairCode(schema_version: challenge.schemaVersion, challenge_id: challenge.challengeID, code: pairing.plainCode,
-                                       expires_at: challenge.expiresAtISO8601, scopes: challenge.scopes))
+                                       expires_at: challenge.expiresAtISO8601, scopes: challenge.scopes, tls_sha256: tlsFingerprint))
             } else {
-                print("Challenge \(challenge.challengeID)\nCode \(pairing.plainCode)\nExpires \(challenge.expiresAtISO8601)")
+                var text = "Challenge \(challenge.challengeID)\nCode \(pairing.plainCode)\nExpires \(challenge.expiresAtISO8601)"
+                if let tlsFingerprint { text += "\nTLS-SHA256 \(tlsFingerprint)" }
+                print(text)
             }
 
         case ("server", "devices"):
@@ -107,20 +111,35 @@ extension SonookCLI {
             else { print(revoked ? "Device revoked." : "No active device with that ID.") }
 
         case ("serve", _):
-            let opts = try AudioCommandOptions(args[...], options: ["--host", "--port", "--ready-file", "--llm"],
+            let opts = try AudioCommandOptions(args[...], options: ["--host", "--port", "--ready-file", "--llm", "--tls-p12", "--tls-password"],
                                                switches: ["--allow-lan", "--llm-context"])
             guard let port = UInt16(opts.values["--port"] ?? "8765") else { throw EngineSDKError.invalidInput("--port must be 0…65535") }
             let host = opts.values["--host"] ?? "127.0.0.1"
-            let server = try engine().makeHTTPServer(config: ServerConfig(host: host, port: port, allowLAN: opts.flags.contains("--allow-lan")),
-                                                     useLLMContext: opts.flags.contains("--llm-context"), llmModelID: opts.values["--llm"])
-            try await serve(server, host: host, readyFile: opts.values["--ready-file"].map(file), jsonMode: jsonMode)
+            let allowLAN = opts.flags.contains("--allow-lan")
+            let isLoopback = ["127.0.0.1", "::1", "localhost"].contains(host)
+
+            var loadedTLS: LoadedTLSIdentity?
+            if let p12Path = opts.values["--tls-p12"] {
+                loadedTLS = try ServerTLSIdentityLoader.loadPKCS12(at: file(p12Path), password: opts.values["--tls-password"] ?? "")
+            } else if allowLAN && !isLoopback {
+                loadedTLS = try ServerTLSIdentityLoader.ensureWorkspaceSelfSignedIdentity(workspaceRoot: resolveWorkspaceURL(from: args))
+            }
+
+            let server = try engine().makeHTTPServer(
+                config: ServerConfig(host: host, port: port, allowLAN: allowLAN, tlsIdentity: loadedTLS?.secIdentity),
+                useLLMContext: opts.flags.contains("--llm-context"),
+                llmModelID: opts.values["--llm"]
+            )
+            // Keep the ephemeral TLS keychain alive for the entire lifetime of the server.
+            defer { _ = loadedTLS }
+            try await serve(server, host: host, tlsSHA256: loadedTLS?.certificateSHA256, readyFile: opts.values["--ready-file"].map(file), jsonMode: jsonMode)
 
         default:
             throw EngineSDKError.invalidInput("Unknown \(command) action. See sonook \(command) --help.")
         }
     }
 
-    private static func serve(_ server: SonookHTTPServer, host: String, readyFile: URL?, jsonMode: Bool) async throws {
+    private static func serve(_ server: SonookHTTPServer, host: String, tlsSHA256: String?, readyFile: URL?, jsonMode: Bool) async throws {
         let (termination, continuation) = AsyncStream<Void>.makeStream()
         let signals = [SIGINT, SIGTERM].map { number in
             signal(number, SIG_IGN)
@@ -132,12 +151,14 @@ extension SonookCLI {
         defer { for source in signals { source.cancel() } }
 
         let port = try await server.start()
-        struct Endpoint: Encodable { let host: String, port: UInt16, url: String }
+        struct Endpoint: Encodable { let host: String, port: UInt16, url: String, tls_sha256: String? }
+        let scheme = tlsSHA256 != nil ? "https" : "http"
         let address = host.contains(":") ? "[\(host)]" : host
-        let endpoint = Endpoint(host: host, port: port, url: "http://\(address):\(port)")
+        let endpoint = Endpoint(host: host, port: port, url: "\(scheme)://\(address):\(port)", tls_sha256: tlsSHA256)
         do {
             if let readyFile { try JSONEncoder().encode(endpoint).write(to: readyFile, options: .atomic) }
             stderrWrite("Listening on \(endpoint.url)\n")
+            if let tlsSHA256 { stderrWrite("TLS SHA-256: \(tlsSHA256)\n") }
             if jsonMode { try printJSON(endpoint) }
             for await _ in termination {}
         } catch {
