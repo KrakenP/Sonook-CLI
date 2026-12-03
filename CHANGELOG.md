@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.1.2 — Faster Local LLM Analysis, Accelerated VoxCPM2 TTS & Background Activity Guard
+
+This patch release substantially accelerates both local LLM chapter analysis and local VoxCPM2 48 kHz speech synthesis on Apple Silicon while preserving synthesis accuracy, and adds macOS activity assertions so long-running inference stays at full speed in the background.
+
+> 中文要点：本版本大幅提升本地 LLM 章节解析与 VoxCPM2 语音合成速度（在 M5 Max 20 段实测中 VoxCPM2 合成 RTF 从 0.218 降至 0.148–0.153，CER 2.38% 保持一致），并加入 macOS 活跃任务保活与显存池复用策略，消除后台降频与长文本解析冗余重试。
+
+### Highlights & New Features
+- **Accelerated local VoxCPM2 TTS inference**: Added a precision-preserving custom Metal RoPE kernel (`sonook_vox_precise_rope`) alongside `MLXFast.RoPE`, lazy post-load QKV and Gate+Up projection fusion (for both BF16 `Linear` and 8-bit `QuantizedLinear`), pre-allocated SDPA-layout KV caches with fused `.causal` attention, stateless compiled SwiGLU / CFG-Euler ops, cached reference-audio embeddings, and pipelined `asyncEval` stop checks. In 20-segment 48 kHz Release benchmarks on Apple Silicon (M5 Max), aggregate RTF improved from `0.218` to `0.148–0.153` (~32% faster) with identical 20/20 ASR CER (`2.38%`, 16/20 passed).
+- **Much faster local LLM chapter analysis (`NarrativeKit` & `MLXLLMProvider`)**: Pure narration paragraphs now bypass redundant LLM attribution deterministically; dialogue attribution runs in adaptive dialogue-only windows with compact single-line JSON output; character extraction emits incremental updates for existing locked characters with strict alias hygiene (preventing alias snowballing and truncation retries); and `MLXLLMProvider` prefers text-only `LLMModelFactory` loading with real prompt/output token accounting.
+- **macOS background inference activity guard (`ModelResourceManager`)**: Holds a `.userInitiated` `ProcessInfo` activity assertion across active and queued GPU model leases on macOS so local LLM/TTS/ASR synthesis is not throttled by App Nap or interrupted by idle system sleep, and reuses bounded MLX Metal caches across consecutive segments instead of flushing the pool twice per segment (still reclaiming fully on errors, evictions, and unload).
+
+### Bug Fixes
+- **Fixed character alias snowballing and speaker misattribution in long books**: Bounded aliases per character card, filtered generic honorifics from alias merging, and prevented same-chapter cross-character absorption.
+- **Fixed redundant per-segment MLX Metal cache flushes**: Eliminated double `MemoryProbe.clearMLXCache()` churn between `MLXVoxCPM2Provider` and `ModelResourceManager` while preserving zero active/cached MLX memory after unload.
+- **Added `ModelRuntimeTests` regression coverage**: Added unit tests verifying LongRoPE precision and weight reload invalidation, incremental KV-cache equivalence across buffer growth, sway schedule and compiled Euler math, fused projection equivalence, prefill parity, allocator reuse/error cleanup, and macOS activity assertion handoff.
+
+### Upgrade & Compatibility
+- Upgrade locally with `git pull && bash scripts/install.sh` (verify with `sonook --version`).
+- Fully backward-compatible with v1.1.0 / v1.1.1 SQLite workspaces, analyzed chapters, cached segment audio, and `.audiopack` v1 releases; no migration required.
+
+### Full Changelog
+- https://github.com/KrakenP/Sonook-CLI/compare/v1.1.1...v1.1.2
+
 ## 1.1.1 — Resilient Long-Chapter Analysis, Full-Stage Resume & LAN TLS
 
 This patch release eliminates whole-book analysis aborts caused by malformed or truncated LLM JSON on long chapters, adds full-stage project checkpoint resume to `EngineSDK`, ensures GPU model memory is always released on failure/cancellation, and enables automatic self-signed TLS for LAN sync servers.

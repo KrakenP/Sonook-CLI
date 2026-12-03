@@ -112,6 +112,7 @@ let package = Package(
             resources: [.copy("Fixtures")]
         ),
         .testTarget(name: "StorageKitTests", dependencies: ["AudioCore", "StorageKit"]),
+        .testTarget(name: "ModelRuntimeTests", dependencies: ["AudioCore", "ModelRuntime"]),
         .testTarget(name: "EngineSDKTests", dependencies: ["EngineSDK", "AudioCore", "AudioRenderKit", "StorageKit"]),
         .testTarget(name: "WorkflowKitTests", dependencies: ["AudioCore", "StorageKit", "WorkflowKit"]),
         .testTarget(name: "ContentKitTests", dependencies: ["AudioCore", "ContentKit"]),

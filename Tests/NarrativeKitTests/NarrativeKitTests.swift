@@ -87,12 +87,18 @@ private func validate(_ lines: [(String, Bool, String?, Double)]) -> [NarrativeU
 }
 
 @Test func deterministicRequestsBatchesAndReviewCounts() async throws {
-    let units = (0..<13).map {
-        NarrativeUnitInput(index: $0, segmentID: "s\($0)", sourceText: "原文\($0)号", spokenText: "话", isQuotedDialogue: $0 == 2 || $0 >= 10)
+    let units = (0..<26).map {
+        NarrativeUnitInput(index: $0, segmentID: "s\($0)", sourceText: "原文\($0)号", spokenText: "话",
+                           isQuotedDialogue: [4, 6, 9, 10, 19, 20, 21].contains($0))
     }
     // The fake returns the same indices for both batches, including out-of-batch rows.
     let fake = RecordingLLM(#"{"coreference_notes":"","characters":[{"canonical_name":"阿七","voice_design_prompt":"清朗"}]}"#,
-                            attribution: #"{"attributions":[{"index":2,"speaker":"阿七","confidence":0.95},{"index":10,"speaker":"阿七","confidence":0.96},{"index":11,"speaker":"阿七","confidence":0.3}]}"#)
+                            attribution: """
+                                {"attributions":[{"index":4,"speaker":"阿七","confidence":1},{"index":6,"speaker":"阿七","confidence":1},
+                                {"index":9,"speaker":"阿七","confidence":1},{"index":10,"speaker":"阿七","confidence":0.96},
+                                {"index":19,"speaker":"阿七","confidence":1},{"index":20,"speaker":"阿七","confidence":0.3},
+                                {"index":7,"speaker":"阿七","style_instruction":"错误旁白"},{"index":99,"speaker":"阿七"}]}
+                                """)
     func analyze() async throws -> NarrativeChapterOutput {
         try await NarrativeAnalyzer.analyzeChapter(projectID: "p", chapterNumber: 1, chapterText: "原文", units: units,
                                                   existingCatalog: nil, llmProvider: fake, seed: 721)
@@ -103,14 +109,28 @@ private func validate(_ lines: [(String, Bool, String?, Double)]) -> [NarrativeU
     #expect(second.proposedStagesByCharacterID == first.proposedStagesByCharacterID)
     #expect(second.autoAttributedCount == first.autoAttributedCount && second.needsReviewCount == first.needsReviewCount)
     #expect(second.chapterMemory?.summary == first.chapterMemory?.summary)
-    #expect(first.autoAttributedCount == 11 && first.needsReviewCount == 2)
-    #expect(first.attributions[11].needsReviewReason == "low_confidence_attribution")
-    #expect(first.attributions[12].needsReviewReason == "unresolved_dialogue_speaker")
+    #expect(first.autoAttributedCount == 24 && first.needsReviewCount == 2)
+    #expect(first.attributions[20].needsReviewReason == "low_confidence_attribution")
+    #expect(first.attributions[21].needsReviewReason == "unresolved_dialogue_speaker")
+    #expect(first.attributions.map(\.index) == units.map(\.index))
+    for unit in units where !unit.isQuotedDialogue {
+        #expect(first.attributions[unit.index] == .init(index: unit.index, speakerID: "char_narrator", emotion: "calm",
+                                                         styleInstruction: "平稳克制", pauseAfterMs: 360, confidence: 1,
+                                                         evidence: ["[deterministic:narration]"]))
+    }
     let requests = await fake.requests
-    #expect(requests.count == 6)
+    try #require(requests.count == 6)
     #expect(requests.allSatisfy { $0.parameters["temperature"] == "0.0" && $0.parameters["seed"] == "721" && $0.parameters["enable_thinking"] == "false" })
-    #expect(requests[1].prompt.contains("原文11号") && !requests[1].prompt.contains("原文12号"))
-    #expect(requests[2].prompt.contains("原文8号") && !requests[2].prompt.contains("原文7号"))
+    let firstBatch = requests[1].prompt
+    #expect(firstBatch.contains("本批仅需输出以下 [对白] 编号（共 4 条）：4,6,9,10"))
+    #expect(firstBatch.contains("上文衔接参考（无需输出）：\n[1] 原文1号\n[2] 原文2号\n[3] 原文3号"))
+    #expect(firstBatch.contains("[4] [对白·需输出] 原文4号\n[5] [旁白·仅上下文] 原文5号\n[6] [对白·需输出] 原文6号"))
+    #expect(firstBatch.contains("下文衔接参考（无需输出）：\n[11] 原文11号\n[12] 原文12号\n[13] 原文13号"))
+    #expect(!firstBatch.contains("原文0号") && !firstBatch.contains("原文14号"))
+    let secondBatch = requests[2].prompt
+    #expect(secondBatch.contains("本批仅需输出以下 [对白] 编号（共 3 条）：19,20,21"))
+    #expect(secondBatch.contains("原文16号") && !secondBatch.contains("原文15号"))
+    #expect(secondBatch.contains("原文24号") && !secondBatch.contains("原文25号"))
 
     // Verify pure-narration chapters skip LLM attribution batches entirely (1 profile call only).
     let narrationOnlyUnits = (0..<12).map {
@@ -122,6 +142,34 @@ private func validate(_ lines: [(String, Bool, String?, Double)]) -> [NarrativeU
     #expect(await narrFake.requests.count == 1)
     #expect(narrOut.autoAttributedCount == 12 && narrOut.needsReviewCount == 0)
     #expect(narrOut.attributions.allSatisfy { $0.speakerID == "char_narrator" })
+}
+
+@Test func adaptiveDialogueWindowsRespectLimitsAndAlwaysIncludeAnOversizedDialogue() async throws {
+    let cases: [(positions: [Int], lengths: [Int: Int], targets: [[Int]])] = [
+        (Array(0..<13), [:], [Array(0..<12), [12]]),
+        ([0, 31, 32], [:], [[0, 31], [32]]),
+        ([0, 1, 2, 11, 20], [:], [[0, 1, 2, 11], [20]]), // Eight narration units before and after turn four.
+        ([0, 1, 2, 3, 11, 19], [:], [[0, 1, 2, 3, 11, 19]]), // Seven-unit gaps do not accumulate.
+        ([0, 2, 3], [1: 1798], [[0, 2], [3]]),
+        ([0, 1, 2], [1: 1801], [[0], [1], [2]])
+    ]
+    for example in cases {
+        let last = try #require(example.positions.last)
+        let units = (0...last).map { pos in
+            let text = String(repeating: "字", count: example.lengths[pos] ?? 1)
+            return NarrativeUnitInput(index: 100 + pos, segmentID: "s\(pos)", sourceText: text, spokenText: text,
+                                      isQuotedDialogue: example.positions.contains(pos))
+        }
+        let fake = RecordingLLM(#"{"characters":[]}"#)
+        _ = try await NarrativeAnalyzer.analyzeChapter(projectID: "p", chapterNumber: 1, chapterText: "测试",
+                                                      units: units, existingCatalog: nil, llmProvider: fake)
+        let prompts = await fake.requests.dropFirst().map(\.prompt)
+        #expect(prompts.count == example.targets.count)
+        for (prompt, positions) in zip(prompts, example.targets) {
+            let indices = positions.map { String(100 + $0) }.joined(separator: ",")
+            #expect(prompt.components(separatedBy: "\n").contains("本批仅需输出以下 [对白] 编号（共 \(positions.count) 条）：\(indices)"))
+        }
+    }
 }
 
 @Test func stagesAreGroundedInCurrentChapterAndLeaveLockedAnchorIntact() async throws {
@@ -154,11 +202,43 @@ private func validate(_ lines: [(String, Bool, String?, Double)]) -> [NarrativeU
     #expect(request.prompt.contains("初出茅庐") && !request.prompt.contains("远期秘密") && !request.prompt.contains("未来基调"))
 }
 
+@Test func omittedActiveProfilesKeepLockedVoicesAndUseLastKnownStatusOrPersona() async throws {
+    let anchor = VoiceTimbreAnchor(anchorID: "anchor", assetID: "voice", fileSHA256: "digest", generatorProviderID: "local",
+                                  generatorModelID: "fake", designPrompt: "清朗", auditionText: "早。", sampleRate: 24000, createdAtISO8601: "t")
+    let hero = CharacterVoiceCard(characterID: "a", canonicalName: "阿七",
+                                  aliases: ["七哥", "七郎", "小七", "阿齐", "齐哥", "第六别名"],
+                                  personaSummary: "守渡口的船工", voiceDesignPrompt: "清朗", timbreAnchor: anchor, locked: true)
+    let guest = CharacterVoiceCard(characterID: "b", canonicalName: "阿九", personaSummary: "进京的旅人", locked: true)
+    let catalog = CharacterVoiceCatalog(projectID: "p", cards: [NarrativeAnalyzer.defaultNarratorCard(), hero, guest])
+    let previous = ChapterMemoryRecord(projectID: "p", chapterID: "ch1", chapterNumber: 1, sourceDocumentRevision: "r",
+                                       summary: "渡口停航。", activeCharacterIDs: ["a"], characterStates: [
+                                        .init(characterID: "a", canonicalName: "阿七", statusSummary: "在渡口等水退", lastSeenChapter: 1)
+                                       ], createdAtISO8601: "t")
+    let fake = RecordingLLM(#"{"characters":[]}"#, attribution: """
+        {"attributions":[{"index":0,"speaker":"阿七","confidence":1},{"index":1,"speaker":"阿九","confidence":1}]}
+        """)
+    let units = ["“还要等。”", "“我等。”"].enumerated().map { i, line in
+        NarrativeUnitInput(index: i, segmentID: "s\(i)", sourceText: line, spokenText: line, isQuotedDialogue: true)
+    }
+    let output = try await NarrativeAnalyzer.analyzeChapter(projectID: "p", chapterNumber: 2, chapterText: "阿七与阿九在渡口交谈。",
+                                                            units: units, existingCatalog: catalog, llmProvider: fake, priorMemories: [previous])
+    #expect(output.catalog == catalog)
+    let states = try #require(output.chapterMemory?.characterStates)
+    #expect(states.map(\.characterID) == ["a", "b"] && states.allSatisfy { $0.lastSeenChapter == 2 })
+    #expect(states.map(\.statusSummary) == ["在渡口等水退", guest.personaSummary])
+    let requests = await fake.requests
+    try #require(requests.count == 2)
+    for request in requests {
+        #expect(request.prompt.contains("齐哥") && !request.prompt.contains("第六别名"))
+    }
+}
+
 actor RetryingLLM: LLMProvider {
     let capabilities: LLMCapabilities
     private(set) var isLoaded = true
     private(set) var maxTokensSeen = [String]()
     private(set) var temperaturesSeen = [String]()
+    private(set) var seedsSeen = [String?]()
     private(set) var repetitionPenaltiesSeen = [String?]()
     private var profileAttempts = 0
     private var attributionAttempts = 0
@@ -184,6 +264,7 @@ actor RetryingLLM: LLMProvider {
     func generateAccepted(prompt: String, parameters: AcceptedParameters) -> LLMResponse {
         maxTokensSeen.append(parameters.values["max_tokens"] ?? "")
         temperaturesSeen.append(parameters.values["temperature"] ?? "")
+        seedsSeen.append(parameters.values["seed"])
         repetitionPenaltiesSeen.append(parameters.values["repetition_penalty"])
         if prompt.contains("coreference_notes") {
             profileAttempts += 1
@@ -214,7 +295,7 @@ actor RetryingLLM: LLMProvider {
     )
     #expect(output.catalog.resolveCharacter(namedOrAliased: "阿七") != nil)
     #expect(output.autoAttributedCount == 1 && output.needsReviewCount == 0)
-    #expect(await fake.maxTokensSeen == ["4096", "8192", "2400", "3600"])
+    #expect(await fake.maxTokensSeen == ["3072", "4096", "1600", "2600"])
     #expect(await fake.temperaturesSeen == ["0.0", "0.25", "0.0", "0.2"])
     #expect(await fake.repetitionPenaltiesSeen == [nil, nil, nil, nil])
 
@@ -224,8 +305,9 @@ actor RetryingLLM: LLMProvider {
         existingCatalog: nil, llmProvider: compactFallback, seed: 42
     )
     #expect(output2.catalog.resolveCharacter(namedOrAliased: "阿七") != nil)
-    #expect(await compactFallback.maxTokensSeen == ["4096", "8192", "4096", "2400", "3600"])
+    #expect(await compactFallback.maxTokensSeen == ["3072", "4096", "3072", "1600", "2600"])
     #expect(await compactFallback.temperaturesSeen == ["0.0", "0.25", "0.35", "0.0", "0.2"])
+    #expect(await compactFallback.seedsSeen == ["42", "43", "44", "42", "43"])
     #expect(await compactFallback.repetitionPenaltiesSeen == [nil, "1.15", "1.2", nil, "1.12"])
 }
 
@@ -237,7 +319,7 @@ actor RetryingLLM: LLMProvider {
           "characters": [
             {
               "canonical_name": "阿炭",
-              "aliases": ["三花老猫", "猫爷（自称）", "小长虫", "小青蛇", "三花老猫、小长虫"],
+              "aliases": ["三花老猫", "猫爷（自称）", "小长虫", "小青蛇", "三花老猫、小长虫", "前辈（尊称）", "高人", "隐世真三境凝煞大能", "顾清明"],
               "persona_summary": "开了灵智的三花老猫",
               "voice_design_prompt": "慵懒中带傲气的男声"
             },
@@ -246,7 +328,8 @@ actor RetryingLLM: LLMProvider {
               "aliases": ["铁链鬼差", "白面鬼差", "白面"],
               "persona_summary": "手持铁链的青面鬼差",
               "voice_design_prompt": "低沉阴冷男声"
-            }
+            },
+            {"canonical_name":" 顾清明 ","aliases":["阿炭"]}
           ]
         }
         """,
@@ -263,11 +346,37 @@ actor RetryingLLM: LLMProvider {
     #expect(!cat.aliases.contains("小长虫"))
     #expect(!cat.aliases.contains("小青蛇"))
     #expect(!cat.aliases.contains("三花老猫、小长虫"))
+    #expect(cat.aliases == ["三花老猫", "猫爷"])
+    let peer = try #require(out.catalog.resolveCharacter(namedOrAliased: "顾清明"))
+    #expect(peer.characterID != cat.characterID && peer.aliases.isEmpty)
 
     let bailiff = try #require(out.catalog.resolveCharacter(namedOrAliased: "青面鬼差"))
     #expect(bailiff.aliases.contains("铁链鬼差"))
     #expect(!bailiff.aliases.contains("白面鬼差"))
     #expect(!bailiff.aliases.contains("白面"))
+}
+
+@Test func aliasCapacityCountsOnlyNewNamesOnTheMatchedCard() async throws {
+    let aliases = ["小顾", "顾兄", "阿明", "小明", "明哥", "顾郎", "明叔"]
+    let existing = CharacterVoiceCatalog(projectID: "p", cards: [
+        NarrativeAnalyzer.defaultNarratorCard(), .init(characterID: "a", canonicalName: "顾清明", aliases: aliases)
+    ])
+    let fake = RecordingLLM("""
+        {"characters":[{"canonical_name":"顾清明","aliases":["顾兄","高人","明叔","清明哥","明公"]},
+        {"canonical_name":"阿炭","aliases":["一花","二花","三花","四花","五花","六花","七花","八花","九花"]}]}
+        """)
+    let first = try await NarrativeAnalyzer.analyzeChapter(projectID: "p", chapterNumber: 1, chapterText: "顾清明与阿炭。",
+                                                           units: [], existingCatalog: existing, llmProvider: fake)
+    #expect(first.catalog.resolveCharacter(namedOrAliased: "顾清明")?.aliases == aliases + ["清明哥"])
+    #expect(first.catalog.resolveCharacter(namedOrAliased: "阿炭")?.aliases == ["一花","二花","三花","四花","五花","六花","七花","八花"])
+
+    let reveal = RecordingLLM(#"{"characters":[{"canonical_name":"顾长生","aliases":["顾兄","长生哥"]}]}"#)
+    let second = try await NarrativeAnalyzer.analyzeChapter(projectID: "p", chapterNumber: 2, chapterText: "顾长生。",
+                                                            units: [], existingCatalog: existing, llmProvider: reveal)
+    #expect(second.catalog.resolveCharacter(namedOrAliased: "顾长生")?.aliases == aliases + ["顾长生"])
+    let full = try await NarrativeAnalyzer.analyzeChapter(projectID: "p", chapterNumber: 2, chapterText: "顾长生。",
+                                                          units: [], existingCatalog: first.catalog, llmProvider: reveal)
+    #expect(full.catalog == first.catalog)
 }
 
 actor AlwaysBrokenProfileLLM: LLMProvider {

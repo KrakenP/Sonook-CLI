@@ -35,9 +35,10 @@ final class SVoxScalarQuantizationLayer: Module {
 
 struct SonookVoxCPM2EncodedReference: @unchecked Sendable {
     /// Right-padded VAE latent patches for isolated `[103, ref_feat, 104]` timbre channel.
-    let refFeat: MLXArray
+    let refFeatEmbed: MLXArray
     /// Left-padded VAE latent patches for continuation suffix in `ref_continuation` (Ultimate Cloning).
     let promptFeat: MLXArray
+    let promptFeatEmbed: MLXArray
 }
 
 // MARK: - Sonook VoxCPM2 Model
@@ -137,8 +138,17 @@ final class SonookVoxCPM2Model: Module, @unchecked Sendable {
         let trimmed = Self.trimEdgeSilence(audio, sampleRate: sampleRate)
         let refFeat = try encodeWav(trimmed, padLeft: false)
         let promptFeat = try encodeWav(trimmed, padLeft: true)
-        eval(refFeat, promptFeat)
-        return SonookVoxCPM2EncodedReference(refFeat: refFeat, promptFeat: promptFeat)
+        // Quantized embeddings store integer weights but return floating-point activations.
+        let dtype = baseLM.embedTokens!(MLXArray([audioStartToken])).dtype
+        // Patches attend only within themselves. Batch both padding directions through the
+        // same prefill GEMMs, then retain the two independently addressable token sequences.
+        let features = MLX.concatenated([refFeat, promptFeat], axis: 0)
+        let embeddings = encToLmProj(featEncoder(features[.newAxis].asType(dtype)))
+        let refFeatEmbed = embeddings[0..., ..<refFeat.dim(0), 0...]
+        let promptFeatEmbed = embeddings[0..., refFeat.dim(0)..., 0...]
+        eval(refFeatEmbed, promptFeat, promptFeatEmbed)
+        return SonookVoxCPM2EncodedReference(refFeatEmbed: refFeatEmbed, promptFeat: promptFeat,
+                                             promptFeatEmbed: promptFeatEmbed)
     }
 
     /// Trims excessive leading/trailing dead silence from reference audio while keeping a small natural margin
@@ -194,29 +204,6 @@ final class SonookVoxCPM2Model: Module, @unchecked Sendable {
         return trimmed.reshaped(numPatches, patchSize, -1)
     }
 
-    private func makeRefPrefix(_ refFeat: MLXArray) -> (MLXArray, MLXArray, MLXArray, MLXArray) {
-        let refLen = refFeat.dim(0)
-        let z1 = MLXArray.zeros([1, patchSize, featDim])
-
-        let tokens = MLX.concatenated([
-            MLXArray([refAudioStartToken]),
-            MLXArray.zeros([refLen]).asType(.int32),
-            MLXArray([refAudioEndToken]),
-        ])
-        let feats = MLX.concatenated([z1, refFeat, z1], axis: 0)
-        let tMask = MLX.concatenated([
-            MLXArray([Float(1)]),
-            MLXArray.zeros([refLen]),
-            MLXArray([Float(1)]),
-        ])
-        let aMask = MLX.concatenated([
-            MLXArray([Float(0)]),
-            MLXArray.ones([refLen]),
-            MLXArray([Float(0)]),
-        ])
-        return (tokens, feats, tMask, aMask)
-    }
-
     // MARK: - Tokenization
 
     func tokenize(_ text: String) throws -> [Int] {
@@ -252,6 +239,36 @@ final class SonookVoxCPM2Model: Module, @unchecked Sendable {
 
     // MARK: - Generation
 
+    /// Local attention operates within each patch. Only audio positions contribute a feature
+    /// embedding to either LM, so text and sentinel positions can be assembled directly.
+    func prefillEmbeddings(
+        textIDs: [Int], reference: SonookVoxCPM2EncodedReference?, continuation: Bool
+    ) -> (combined: MLXArray, audio: MLXArray, audioMask: MLXArray) {
+        let scale = Float(config.lmConfig.useMup ? config.lmConfig.scaleEmb : 1)
+        var tokens = textIDs.map(Int32.init) + [audioStartToken]
+        if reference != nil { tokens.insert(refAudioEndToken, at: 0) }
+        let text = baseLM.embedTokens!(MLXArray(tokens)[.newAxis]) * scale
+        var combined = [text]
+        var audio = [MLXArray.zeros(like: text)]
+        var masks = [MLXArray.zeros([1, text.dim(1), 1], dtype: text.dtype)]
+        if let reference {
+            let start = baseLM.embedTokens!(MLXArray([refAudioStartToken])[.newAxis]) * scale
+            let ref = reference.refFeatEmbed
+            combined.insert(contentsOf: [start, ref], at: 0)
+            audio.insert(contentsOf: [MLXArray.zeros(like: start), ref], at: 0)
+            masks.insert(contentsOf: [.zeros([1, 1, 1], dtype: text.dtype),
+                                      .ones([1, ref.dim(1), 1], dtype: text.dtype)], at: 0)
+            if continuation {
+                let prompt = reference.promptFeatEmbed
+                combined.append(prompt)
+                audio.append(prompt)
+                masks.append(.ones([1, prompt.dim(1), 1], dtype: text.dtype))
+            }
+        }
+        return (MLX.concatenated(combined, axis: 1), MLX.concatenated(audio, axis: 1),
+                MLX.concatenated(masks, axis: 1))
+    }
+
     func generate(
         text: String,
         encodedReference: SonookVoxCPM2EncodedReference?,
@@ -260,105 +277,32 @@ final class SonookVoxCPM2Model: Module, @unchecked Sendable {
         temperature: Float,
         cfgValue: Float? = nil,
         inferenceTimesteps: Int? = nil
-    ) async throws -> MLXArray {
+    ) throws -> MLXArray {
         let resolvedMaxTokens = maxTokens ?? config.maxLength
         let minTokens = 2
         let resolvedTimesteps = inferenceTimesteps ?? config.inferenceTimesteps
         let resolvedCFG = cfgValue ?? config.cfgScale
-        let scaleEmb = Float(config.lmConfig.useMup ? config.lmConfig.scaleEmb : 1)
-        let latentDim = audioVAE.latentDim
+        let trimmed = refText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let continuation = encodedReference != nil && !trimmed.isEmpty
+        let textIDs = try tokenize(continuation ? trimmed + text : text)
+        let prefill = prefillEmbeddings(textIDs: textIDs, reference: encodedReference, continuation: continuation)
+        let dtype = prefill.audioMask.dtype
+        let prompt = continuation ? encodedReference?.promptFeat : nil
+        let contextLen = min(3, prompt?.dim(0) ?? 0)
+        var prefixFeatCond = contextLen > 0
+            ? prompt![-1][.newAxis].asType(dtype)
+            : MLXArray.zeros([1, patchSize, audioVAE.latentDim], dtype: dtype)
 
-        let trimmedRefText = refText?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let useContinuation = (encodedReference != nil) && (trimmedRefText != nil && !trimmedRefText!.isEmpty)
-
-        let textToken: MLXArray
-        let audioFeat: MLXArray
-        let textMask: MLXArray
-        let audioMask: MLXArray
-        let contextLen: Int
-
-        if let encodedReference, useContinuation, let promptText = trimmedRefText {
-            // Official VoxCPM2 Ultimate Cloning (`ref_continuation`):
-            // [ref_start, ref_feat, ref_end] + tokenize(promptText + targetText) + [audio_start] + prompt_feat
-            let textIds = try tokenize(promptText + text)
-            let tokenArray = MLXArray((textIds + [Int(audioStartToken)]).map { Int32($0) })
-            let textLength = tokenArray.dim(0)
-
-            let (refTokens, refFeats, refTMask, refAMask) = makeRefPrefix(encodedReference.refFeat)
-            let promptFeat = encodedReference.promptFeat
-            let promptLen = promptFeat.dim(0)
-
-            let promptPadToken = MLXArray.zeros([promptLen]).asType(.int32)
-            let textPadFeat = MLXArray.zeros([textLength, patchSize, latentDim])
-
-            textToken = MLX.concatenated([refTokens, tokenArray, promptPadToken])
-            audioFeat = MLX.concatenated([refFeats, textPadFeat, promptFeat], axis: 0)
-            textMask = MLX.concatenated([
-                refTMask,
-                MLXArray.ones([textLength]),
-                MLXArray.zeros([promptLen]),
-            ])
-            audioMask = MLX.concatenated([
-                refAMask,
-                MLXArray.zeros([textLength]),
-                MLXArray.ones([promptLen]),
-            ])
-            contextLen = min(3, promptLen)
-        } else if let encodedReference {
-            // Isolated reference cloning mode (no transcript continuation)
-            let textIds = try tokenize(text)
-            let tokenArray = MLXArray((textIds + [Int(audioStartToken)]).map { Int32($0) })
-            let textLength = tokenArray.dim(0)
-
-            let (refTokens, refFeats, refTMask, refAMask) = makeRefPrefix(encodedReference.refFeat)
-            let textPadFeat = MLXArray.zeros([textLength, patchSize, latentDim])
-
-            textToken = MLX.concatenated([refTokens, tokenArray])
-            audioFeat = MLX.concatenated([refFeats, textPadFeat], axis: 0)
-            textMask = MLX.concatenated([refTMask, MLXArray.ones([textLength])])
-            audioMask = MLX.concatenated([refAMask, MLXArray.zeros([textLength])])
-            contextLen = 0
-        } else {
-            // Zero-shot / Voice Design mode
-            let textIds = try tokenize(text)
-            let tokenArray = MLXArray((textIds + [Int(audioStartToken)]).map { Int32($0) })
-            let textLength = tokenArray.dim(0)
-
-            textToken = tokenArray
-            audioFeat = MLXArray.zeros([textLength, patchSize, latentDim])
-            textMask = MLXArray.ones([textLength])
-            audioMask = MLXArray.zeros([textLength])
-            contextLen = 0
-        }
-
-        let bTextToken = textToken.expandedDimensions(axis: 0)
-        let bAudioFeat = audioFeat.expandedDimensions(axis: 0)
-
-        let textEmbed = baseLM.embedTokens!(bTextToken) * scaleEmb
-        let dtype = textEmbed.dtype
-        let bTextMask = textMask.expandedDimensions(axis: 0).asType(dtype)
-        let bAudioMask = audioMask.expandedDimensions(axis: 0).asType(dtype)
-        let bAudioFeatTyped = bAudioFeat.asType(dtype)
-
-        var featEmbed = featEncoder(bAudioFeatTyped)
-        featEmbed = encToLmProj(featEmbed)
-
-        let combinedEmbed = bTextMask[0..., 0..., .newAxis] * textEmbed
-            + bAudioMask[0..., 0..., .newAxis] * featEmbed
-
-        var prefixFeatCond = bAudioFeatTyped[0..., -1, 0..., 0...] // (1, P, D)
-
-        // Initial forward pass
-        var (encOutputs, lmCache) = baseLM(inputsEmbeds: combinedEmbed)
-        encOutputs = fsqLayer(encOutputs) * bAudioMask[0..., 0..., .newAxis]
-            + encOutputs * bTextMask[0..., 0..., .newAxis]
+        let lmCache = baseLM.layers.map { _ in SVoxKVCache() }
+        let resCache = residualLM.layers.map { _ in SVoxKVCache() }
+        var encOutputs = baseLM(inputsEmbeds: prefill.combined, cache: lmCache)
+        encOutputs = fsqLayer(encOutputs) * prefill.audioMask + encOutputs * (1 - prefill.audioMask)
         var lmHidden = encOutputs[0..., -1, 0...]
-
-        let residualInput = fusionConcatProj(
-            MLX.concatenated([encOutputs, bAudioMask[0..., 0..., .newAxis] * featEmbed], axis: -1)
-        )
-        var (residualOutputs, resCache) = residualLM(inputsEmbeds: residualInput)
+        var stopFlag = MLX.argMax(stopHead(silu(stopProj(lmHidden))), axis: -1)
+        let residualInput = fusionConcatProj(MLX.concatenated([encOutputs, prefill.audio], axis: -1))
+        let residualOutputs = residualLM(inputsEmbeds: residualInput, cache: resCache)
         var residualHidden = residualOutputs[0..., -1, 0...]
+        asyncEval(lmHidden, residualHidden, stopFlag)
 
         var predFeatSeq: [MLXArray] = []
         predFeatSeq.reserveCapacity(resolvedMaxTokens + contextLen)
@@ -394,28 +338,23 @@ final class SonookVoxCPM2Model: Module, @unchecked Sendable {
             predFeatSeq.append(predFeat[0..., .newAxis, 0..., 0...])
             generatedPatchCount += 1
 
-            let currEmbed = featEncoder(predFeat[0..., .newAxis, 0..., 0...].asType(dtype))
-            let currEmbedProj = encToLmProj(currEmbed)
-
-            let stopLogits = stopHead(silu(stopProj(lmHidden)))
-            let stopFlag = MLX.argMax(stopLogits, axis: -1).item(Int.self)
-            if i > minTokens && stopFlag == 1 {
+            if i > minTokens && stopFlag.item(Int.self) == 1 {
                 break
             }
-
-            let newLmOut: MLXArray
-            (newLmOut, lmCache) = baseLM(inputsEmbeds: currEmbedProj, cache: lmCache)
+            let currEmbed = featEncoder(predFeat[0..., .newAxis, 0..., 0...].asType(dtype))
+            let currEmbedProj = encToLmProj(currEmbed)
+            let newLmOut = baseLM(inputsEmbeds: currEmbedProj, cache: lmCache)
             lmHidden = fsqLayer(newLmOut[0..., -1, 0...])
+            stopFlag = MLX.argMax(stopHead(silu(stopProj(lmHidden))), axis: -1)
 
             let currResInput = fusionConcatProj(
                 MLX.concatenated([lmHidden[0..., .newAxis, 0...], currEmbedProj], axis: -1)
             )
-            let newResOut: MLXArray
-            (newResOut, resCache) = residualLM(inputsEmbeds: currResInput, cache: resCache)
+            let newResOut = residualLM(inputsEmbeds: currResInput, cache: resCache)
             residualHidden = newResOut[0..., -1, 0...]
 
             prefixFeatCond = predFeat
-            eval(lmHidden, residualHidden, predFeat)
+            asyncEval(lmHidden, residualHidden, predFeat, stopFlag)
         }
 
         guard generatedPatchCount > 0 else {
@@ -426,6 +365,8 @@ final class SonookVoxCPM2Model: Module, @unchecked Sendable {
         let batch = allFeats.dim(0)
         let allFeatsFlat = allFeats.reshaped(batch, -1, featDim)
 
+        eval(allFeatsFlat)
+        try Task.checkCancellation()
         var audio = audioVAE.decode(allFeatsFlat).flattened()
         if contextLen > 0 {
             let trimSamples = patchSize * audioVAE.decodeChunkSize * contextLen
@@ -493,6 +434,20 @@ final class SonookVoxCPM2Model: Module, @unchecked Sendable {
         }
 
         return result
+    }
+
+    @discardableResult
+    override func update(parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [],
+                         modulePath: [String] = []) throws -> Self {
+        defer { invalidateCache() }
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    func invalidateCache() {
+        baseLM.invalidateCache()
+        residualLM.invalidateCache()
+        featEncoder.invalidateCache()
+        featDecoder.invalidateCache()
     }
 
     static func fromModelDirectory(_ modelDir: URL) async throws -> SonookVoxCPM2Model {

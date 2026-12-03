@@ -111,41 +111,45 @@ class SVoxCPMLocDiT: Module {
         cond: MLXArray,
         dt: MLXArray
     ) -> MLXArray {
-        // x: (N, C, T) → (N, T, C)
-        let xT = x.transposed(0, 2, 1)
-        let xProj = inProj(xT)
+        let projected = inProj(x.transposed(0, 2, 1))
+        let condTokens = condProj(cond.transposed(0, 2, 1))
+        let muTokens = mu.reshaped(x.dim(0), -1, config.hiddenSize)
+        let tComb = timeCondition(t: t, dt: dt, dtype: projected.dtype)
+        let length = muTokens.dim(1) + (conditioning == .tokens ? 1 : 0) + condTokens.dim(1) + projected.dim(1)
+        let rotary = decoder.rope?.patchRotation(length: length)
+        return velocity(projected, muTokens: muTokens, condTokens: condTokens, tComb: tComb, rotary: rotary)
+    }
 
-        // cond: (N, C, T') → (N, T', C)
-        let condT = cond.transposed(0, 2, 1)
-        let condProjVal = condProj(condT)
-        let prefix = condT.dim(1)
+    func timeCondition(t: MLXArray, dt: MLXArray, dtype: DType) -> MLXArray {
+        timeMlp(timeEmbeddings(t).asType(dtype)) + deltaTimeMlp(timeEmbeddings(dt).asType(dtype))
+    }
 
-        let tEmb = timeMlp(timeEmbeddings(t).asType(xProj.dtype))
-        let dtEmb = deltaTimeMlp(timeEmbeddings(dt).asType(xProj.dtype))
-        let tComb = tEmb + dtEmb // (N, H)
-
-        let startTokens: MLXArray
-        switch conditioning {
-        case .summed:
-            startTokens = (mu + tComb).expandedDimensions(axis: 1)
-        case .tokens:
-            let muTokens = mu.reshaped(x.dim(0), -1, xProj.dim(-1))
-            startTokens = MLX.concatenated([muTokens, tComb.expandedDimensions(axis: 1)], axis: 1)
-        }
-        let hidden = MLX.concatenated([startTokens, condProjVal, xProj], axis: 1)
-
-        let (decoded, _) = decoder(inputsEmbeds: hidden, isCausal: false)
-
-        // Skip the conditioning tokens and reference prefix.
-        let sliced = decoded[0..., (startTokens.dim(1) + prefix)..., 0...]
-
-        let out = outProj(sliced)
-
-        return out.transposed(0, 2, 1) // (N, C, T)
+    func velocity(
+        _ projected: MLXArray, muTokens: MLXArray, condTokens: MLXArray, tComb: MLXArray,
+        rotary: SVoxRotation?
+    ) -> MLXArray {
+        let timeToken = tComb.expandedDimensions(axis: 1)
+        let startTokens = conditioning == .summed
+            ? muTokens + timeToken : MLX.concatenated([muTokens, timeToken], axis: 1)
+        let hidden = MLX.concatenated([startTokens, condTokens, projected], axis: 1)
+        let decoded = decoder.forward(hidden, rotary: rotary)
+        let sliced = decoded[0..., (startTokens.dim(1) + condTokens.dim(1))..., 0...]
+        return outProj(sliced).transposed(0, 2, 1)
     }
 }
 
 // MARK: - Unified CFM
+
+private let voxZeroStarEuler = MLX.compile(shapeless: true) {
+    (x: MLXArray, positive: MLXArray, negative: MLXArray, dt: MLXArray, cfg: MLXArray) in
+    let p = positive.flattened(start: 1)
+    let n = negative.flattened(start: 1)
+    let dot = (p * n).sum(axis: 1, keepDims: true)
+    let norm = (n * n).sum(axis: 1, keepDims: true) + 1e-8
+    let baseline = negative * (dot / norm).expandedDimensions(axis: -1)
+    let guided = baseline + cfg.asType(positive.dtype) * (positive - baseline)
+    return x - dt.asType(guided.dtype) * guided
+}
 
 class SVoxUnifiedCFM: Module {
     let inChannels: Int
@@ -166,78 +170,92 @@ class SVoxUnifiedCFM: Module {
         super.init()
     }
 
-    func solveEuler(
-        _ x: MLXArray,
-        tSpan: MLXArray,
-        mu: MLXArray,
-        cond: MLXArray,
-        cfgValue: Float = 1.0,
-        useCfgZeroStar: Bool = true
-    ) -> MLXArray {
-        var t = tSpan[0].item(Float.self)
-        var dt = tSpan[0].item(Float.self) - tSpan[1].item(Float.self)
+    private struct Schedule {
+        let steps: Int
+        let batch: Int
+        let firstActive: Int
+        let deltas: MLXArray
+        let timeConditions: MLXArray
+    }
 
-        var currentX = x
+    private var sampleSchedule: Schedule?
+    private var scheduleInputDType: DType?
 
-        let nSteps = tSpan.dim(0)
-        let zeroInitSteps = max(1, Int(Float(nSteps) * 0.04))
+    func invalidateCache() {
+        sampleSchedule = nil
+        estimator.decoder.invalidateCache()
+    }
 
-        for step in 1 ..< nSteps {
-            let dphiDt: MLXArray
+    static func swaySchedule(nTimesteps: Int) -> [Float] {
+        (0 ... nTimesteps).map { i in
+            let base = 1 - Float(i) / Float(nTimesteps)
+            return base + (cosf((Float.pi / 2) * base) - 1 + base)
+        }
+    }
 
-            if useCfgZeroStar && step <= zeroInitSteps {
-                dphiDt = MLXArray.zeros(like: currentX)
-            } else {
-                let b = currentX.dim(0)
-
-                let xIn = MLX.concatenated([currentX, currentX], axis: 0)
-                let muIn = MLX.concatenated([mu, MLXArray.zeros(like: mu)], axis: 0)
-
-                let n = xIn.dim(0)
-                let tVal = MLX.broadcast(MLXArray(t), to: [n])
-
-                let dtValIn: MLXArray
-                if meanMode {
-                    dtValIn = MLX.broadcast(MLXArray(dt), to: [n])
-                } else {
-                    dtValIn = MLXArray.zeros([n])
-                }
-
-                let condIn = MLX.concatenated([cond, cond], axis: 0).asType(currentX.dtype)
-
-                let out = estimator(xIn, mu: muIn, t: tVal, cond: condIn, dt: dtValIn)
-
-                let chunkSize = b
-                let posOut = out[..<chunkSize]
-                let cfgOut = out[chunkSize...]
-
-                let guided: MLXArray
-                if useCfgZeroStar {
-                    let posFlatOrig = posOut.reshaped(chunkSize, -1)
-                    let negFlat = cfgOut.reshaped(chunkSize, -1)
-
-                    let dotProd = MLX.sum(posFlatOrig * negFlat, axis: 1, keepDims: true)
-                    let sqNorm = MLX.sum(negFlat * negFlat, axis: 1, keepDims: true) + 1e-8
-                    var stStar = dotProd / sqNorm
-                    stStar = stStar.reshaped(chunkSize, 1, 1)
-
-                    guided = cfgOut * stStar + cfgValue * (posOut - cfgOut * stStar)
-                } else {
-                    guided = cfgOut + cfgValue * (posOut - cfgOut)
-                }
-
-                dphiDt = guided
+    private func makeSchedule(
+        _ span: MLXArray, dtype: DType, batch: Int, zeroStar: Bool, integrationDeltas: MLXArray? = nil
+    ) -> Schedule {
+        let steps = span.dim(0) - 1
+        let firstActive = zeroStar ? min(steps, max(1, Int(Float(steps + 1) * 0.04))) : 0
+        var t = span[0].asType(.float32)
+        var conditions = [MLXArray]()
+        var deltas = [MLXArray]()
+        let zero = MLXArray.zeros([batch])
+        for i in 0 ..< steps {
+            let dt = t - span[i + 1].asType(.float32)
+            if i >= firstActive {
+                // Preserve the estimator's original GEMM shape and rounding for low-precision weights.
+                let time = MLX.broadcast(t, to: [batch])
+                let delta = meanMode ? MLX.broadcast(dt, to: [batch]) : zero
+                conditions.append(estimator.timeCondition(t: time, dt: delta, dtype: dtype))
             }
-
-            currentX = currentX - dt * dphiDt
+            if integrationDeltas == nil { deltas.append(dt) }
             t = t - dt
+        }
+        let timeConditions = conditions.isEmpty
+            ? MLXArray.zeros([0, batch, estimator.config.hiddenSize], dtype: dtype) : MLX.stacked(conditions)
+        return Schedule(steps: steps, batch: batch, firstActive: firstActive,
+                        deltas: integrationDeltas ?? MLX.stacked(deltas), timeConditions: timeConditions)
+    }
 
-            if step < nSteps - 1 {
-                dt = t - tSpan[step + 1].item(Float.self)
+    func solveEuler(
+        _ x: MLXArray, tSpan: MLXArray, mu: MLXArray, cond: MLXArray,
+        cfgValue: Float = 1.0, useCfgZeroStar: Bool = true
+    ) -> MLXArray {
+        let dtype = estimator.inProj(x.transposed(0, 2, 1)).dtype
+        let schedule = makeSchedule(tSpan, dtype: dtype, batch: 2 * x.dim(0), zeroStar: useCfgZeroStar)
+        return solveEuler(x, schedule: schedule, mu: mu, cond: cond, cfgValue: cfgValue, zeroStar: useCfgZeroStar)
+    }
+
+    private func solveEuler(
+        _ x: MLXArray, schedule: Schedule, mu: MLXArray, cond: MLXArray, cfgValue: Float, zeroStar: Bool
+    ) -> MLXArray {
+        guard schedule.firstActive < schedule.steps else { return x }
+        let batch = 2 * x.dim(0)
+        let muTokens = MLX.concatenated([mu, MLXArray.zeros(like: mu)], axis: 0)
+            .reshaped(batch, -1, estimator.config.hiddenSize)
+        // Match the row-major GEMM used after the original CFG batch concatenation.
+        let projectedCond = estimator.condProj(contiguous(cond.asType(x.dtype).transposed(0, 2, 1)))
+        let condTokens = MLX.concatenated([projectedCond, projectedCond], axis: 0)
+        let prefix = muTokens.dim(1) + (estimator.conditioning == .tokens ? 1 : 0) + condTokens.dim(1)
+        let rotary = estimator.decoder.rope?.patchRotation(length: prefix + x.dim(2))
+        let cfg = MLXArray(cfgValue)
+        var current = x
+        for i in schedule.firstActive ..< schedule.steps {
+            let batched = concatenated([current, current]).transposed(0, 2, 1)
+            let velocity = estimator.velocity(estimator.inProj(batched), muTokens: muTokens, condTokens: condTokens,
+                                              tComb: schedule.timeConditions[i - schedule.firstActive], rotary: rotary)
+            let (positive, negative) = velocity.split(axis: 0)
+            let dt = schedule.deltas[i]
+            if zeroStar {
+                current = voxZeroStarEuler(current, positive, negative, dt, cfg)
+            } else {
+                let guided = negative + cfg.asType(velocity.dtype) * (positive - negative)
+                current = current - dt.asType(guided.dtype) * guided
             }
         }
-
-        return currentX
+        return current
     }
 
     func sample(
@@ -253,12 +271,25 @@ class SVoxUnifiedCFM: Module {
 
         let z = MLXRandom.normal([B, inChannels, T]).asType(mu.dtype) * temperature
 
-        var tSpan = MLX.linspace(Float(1), Float(0), count: nTimesteps + 1)
-        // Sway scheduling: t + cos(pi/2 * t) - 1 + t = 2t + cos(pi/2 * t) - 1
-        let sway = MLX.cos(MLXArray(Float.pi / 2) * tSpan) - 1 + tSpan
-        tSpan = tSpan + sway
-
-        return solveEuler(z, tSpan: tSpan, mu: mu, cond: cond, cfgValue: cfgValue)
+        if sampleSchedule?.steps != nTimesteps || sampleSchedule?.batch != 2 * B || scheduleInputDType != z.dtype {
+            let tSpan = Self.swaySchedule(nTimesteps: nTimesteps)
+            var t = tSpan[0]
+            let deltas = tSpan.dropFirst().map { next in
+                let dt = t - next
+                t -= dt
+                return dt
+            }
+            // Metal precise::cos and Darwin cosf can differ by one ULP. At the time
+            // encoder's 1000x scale this changes BF16 bins. Bake the original Metal
+            // conditioning once, while the integrator uses the host schedule.
+            let base = MLX.linspace(Float(1), Float(0), count: nTimesteps + 1)
+            let timeSpan = base + (cos(MLXArray(Float.pi / 2) * base) - 1 + base)
+            let dtype = estimator.inProj(z.transposed(0, 2, 1)).dtype
+            sampleSchedule = makeSchedule(timeSpan, dtype: dtype, batch: 2 * B, zeroStar: true,
+                                          integrationDeltas: MLXArray(deltas))
+            scheduleInputDType = z.dtype
+        }
+        return solveEuler(z, schedule: sampleSchedule!, mu: mu, cond: cond, cfgValue: cfgValue, zeroStar: true)
     }
 }
 
@@ -289,13 +320,18 @@ class SVoxCPMLocEnc: Module {
         super.init()
     }
 
-    /// Encode audio patches to per-timestep embeddings.
-    /// - Parameter x: (B, T, P, D) — batch, timesteps, patches, feature dim
-    /// - Returns: (B, T, H) — CLS token output per timestep
+    func invalidateCache() {
+        encoder.invalidateCache()
+    }
+
+    /// Encode independent patches (B, T, P, D) to (B, T, H) CLS embeddings.
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let B = x.dim(0)
         let T = x.dim(1)
         let P = x.dim(2)
+        // The patch encoder reuses the same positions. Preserve the checkpoint's phase rounding
+        // for both reference audio and generated patches.
+        let rotary = encoder.rope?.patchRotation(length: P + 1)
 
         let projected = inProj(x) // (B, T, P, H)
 
@@ -308,7 +344,7 @@ class SVoxCPMLocEnc: Module {
 
         let flat = withCLS.reshaped(B * T, P + 1, -1) // (B*T, P+1, H)
 
-        let (outputs, _) = encoder(inputsEmbeds: flat, isCausal: false)
+        let outputs = encoder.forward(flat, rotary: rotary)
 
         let clsOutput = outputs[0..., 0, 0...] // (B*T, H)
 

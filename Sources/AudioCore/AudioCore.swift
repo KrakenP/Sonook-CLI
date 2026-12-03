@@ -2,7 +2,7 @@ import Foundation
 
 /// Core domain namespace and schema versioning constants for Sonook (听澜).
 public enum AudioCoreInfo: Sendable {
-    public static let version = "1.1.1"
+    public static let version = "1.1.2"
     public static let projectName = "Sonook"
     public static let chineseName = "听澜"
     public static let currentSchemaVersion = 1

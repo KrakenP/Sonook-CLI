@@ -293,7 +293,7 @@ def exercise(binary, root):
         client = Client(port)
         health = client.json("health")
         assert health["status"] == "ok" and health["host_mode"] == "loopback"
-        assert health["engine_version"] == "1.1.1"
+        assert health["engine_version"] == "1.1.2"
         confirmation = dict(challenge_id=pairing["challenge_id"], code=pairing["code"], device_name="Test Player")
         receipt = client.json("pair/confirm", confirmation)
         with client.response("pair/confirm", confirmation, status=(401, 409)):

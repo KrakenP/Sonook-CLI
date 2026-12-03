@@ -42,10 +42,12 @@ public actor MLXLocalLLMProvider: LLMProvider {
         if container != nil { return }
         if Task.isCancelled { throw ProviderCapabilityError.cancelled }
         let t0 = Date()
-        container = try await loadModelContainer(
-            from: modelDirectory,
-            using: #huggingFaceTokenizerLoader()
-        )
+        do {
+            container = try await LLMModelFactory.shared.loadContainer(from: modelDirectory, using: #huggingFaceTokenizerLoader())
+        } catch {
+            if Task.isCancelled { throw ProviderCapabilityError.cancelled }
+            container = try await loadModelContainer(from: modelDirectory, using: #huggingFaceTokenizerLoader())
+        }
         lastLoadDurationMs = Date().timeIntervalSince(t0) * 1000.0
     }
 
@@ -95,15 +97,23 @@ public actor MLXLocalLLMProvider: LLMProvider {
         )
 
         let t0 = Date()
-        let reply: String = try await {
-            let session = ChatSession(
-                container,
-                instructions: systemPrompt,
-                generateParameters: genParams,
-                additionalContext: ["enable_thinking": enableThinking]
-            )
-            return try await session.respond(to: prompt)
-        }()
+        let session = ChatSession(
+            container,
+            instructions: systemPrompt,
+            generateParameters: genParams,
+            additionalContext: ["enable_thinking": enableThinking]
+        )
+        var reply = ""
+        var completion: GenerateCompletionInfo?
+        for try await event in session.streamDetails(to: prompt) {
+            switch event {
+            case .chunk(let chunk): reply += chunk
+            case .info(let info): completion = info
+            case .rejectedToolCall(let rejection): throw RejectedToolCallError(rejection)
+            default: break
+            }
+        }
+        if Task.isCancelled { throw ProviderCapabilityError.cancelled }
         let elapsedMs = Date().timeIntervalSince(t0) * 1000.0
         let mem = MemoryProbe.currentProcessMemory()
         let loadMs = lastLoadDurationMs
@@ -115,8 +125,8 @@ public actor MLXLocalLLMProvider: LLMProvider {
             modelRevision: modelRevision,
             loadDurationMs: loadMs,
             inferenceDurationMs: elapsedMs,
-            promptTokens: nil,
-            outputTokens: nil,
+            promptTokens: completion?.promptTokenCount,
+            outputTokens: completion?.generationTokenCount,
             audioDurationSeconds: nil,
             peakResidentBytes: max(mem.physFootprint, mem.resident)
         )

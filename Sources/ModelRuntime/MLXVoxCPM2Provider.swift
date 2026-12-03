@@ -127,7 +127,7 @@ public actor MLXVoxCPM2Provider: TTSProvider {
         }
 
         let t0 = Date()
-        let audio = try await model.generate(
+        let audio = try model.generate(
             text: effectiveText,
             encodedReference: encodedRef,
             refText: effectiveRefText,
@@ -139,8 +139,9 @@ public actor MLXVoxCPM2Provider: TTSProvider {
         let samples = audio.asArray(Float.self)
         let sr = model.sampleRate
         let durationSec = Double(samples.count) / Double(sr)
-        // Reclaim transient Metal allocator pool buffers after each segment so long chapters don't balloon phys_footprint.
-        MemoryProbe.clearMLXCache()
+        if Memory.cacheMemory > ModelResourceManager.cacheClearThreshold {
+            MemoryProbe.clearMLXCache()
+        }
         let mem = MemoryProbe.currentProcessMemory()
         let loadMs = lastLoadDurationMs
         lastLoadDurationMs = nil

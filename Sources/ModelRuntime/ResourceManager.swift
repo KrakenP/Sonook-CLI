@@ -57,8 +57,7 @@ public struct RuntimeResourceSnapshot: Codable, Equatable, Sendable {
 }
 
 /// Manages single-worker Apple Silicon GPU model leases, hardware-adaptive memory budgets,
-/// interactive-over-background priority ordering at safe segment boundaries, and mandatory
-/// MLX cache reclamation on every segment exit, error, and model switch.
+/// interactive priority at safe segment boundaries, and bounded MLX allocator reuse.
 public actor ModelResourceManager {
     private enum LoadedInstance {
         case llm(any LLMProvider)
@@ -92,6 +91,13 @@ public actor ModelResourceManager {
     public let budgetBytes: UInt64
 
     private var loaded: [String: LoadedRecord] = [:]
+    static let cacheClearThreshold = 512 * 1024 * 1024
+    private var leasesSinceClear = 0
+    private(set) var cacheClearCount = 0
+    #if os(macOS)
+    private var activity: NSObjectProtocol?
+    var hasActiveSystemActivityAssertion: Bool { activity != nil }
+    #endif
     private var gpuBusy: Bool = false
     private var waiters: [Waiter] = []
     private var evictionCount: Int = 0
@@ -107,6 +113,7 @@ public actor ModelResourceManager {
         } else {
             self.budgetBytes = UInt64(Double(phys) * min(max(budgetFraction, 0.25), 0.85))
         }
+        Memory.cacheLimit = Int(min(UInt64(Self.cacheClearThreshold), budgetBytes / 8))
     }
 
     public func snapshot() -> RuntimeResourceSnapshot {
@@ -131,29 +138,18 @@ public actor ModelResourceManager {
 
     /// Acquires exclusive GPU execution turn with priority ordering (`.interactive` preempts queued `.background`
     /// at the next safe segment boundary), ensures the target LLM is loaded within budget, runs `body`,
-    /// and always reclaims transient MLX cache on completion or error.
+    /// and reclaims transient MLX buffers on errors and at periodic lease boundaries.
     public func withLLMLease<T: Sendable>(
         entry: ModelRegistryEntry,
         priority: TaskPriority = .background,
         body: @Sendable (any LLMProvider) async throws -> T
     ) async throws -> T {
-        guard entry.kind == .llm else {
-            throw ModelRuntimeError.modelKindMismatch(modelID: entry.modelID, expected: .llm, actual: entry.kind)
+        try await withLease(entry: entry, kind: .llm, priority: priority) { instance in
+            guard case .llm(let provider) = instance else {
+                throw ModelRuntimeError.modelKindMismatch(modelID: entry.modelID, expected: .llm, actual: entry.kind)
+            }
+            return try await body(provider)
         }
-        try await acquireTurn(priority: priority)
-        defer { releaseTurn() }
-
-        let instance = try await ensureLoaded(entry: entry)
-        guard case .llm(let provider) = instance else {
-            throw ModelRuntimeError.modelKindMismatch(modelID: entry.modelID, expected: .llm, actual: entry.kind)
-        }
-        markLeaseDelta(modelID: entry.modelID, delta: 1)
-        defer {
-            markLeaseDelta(modelID: entry.modelID, delta: -1)
-            MemoryProbe.clearMLXCache()
-            recordPeak(for: entry.modelID)
-        }
-        return try await body(provider)
     }
 
     public func withTTSLease<T: Sendable>(
@@ -161,24 +157,12 @@ public actor ModelResourceManager {
         priority: TaskPriority = .background,
         body: @Sendable (any TTSProvider) async throws -> T
     ) async throws -> T {
-        guard entry.kind == .tts else {
-            throw ModelRuntimeError.modelKindMismatch(modelID: entry.modelID, expected: .tts, actual: entry.kind)
+        try await withLease(entry: entry, kind: .tts, priority: priority) { instance in
+            guard case .tts(let provider) = instance else {
+                throw ModelRuntimeError.modelKindMismatch(modelID: entry.modelID, expected: .tts, actual: entry.kind)
+            }
+            return try await body(provider)
         }
-        try await acquireTurn(priority: priority)
-        defer { releaseTurn() }
-
-        let instance = try await ensureLoaded(entry: entry)
-        guard case .tts(let provider) = instance else {
-            throw ModelRuntimeError.modelKindMismatch(modelID: entry.modelID, expected: .tts, actual: entry.kind)
-        }
-        markLeaseDelta(modelID: entry.modelID, delta: 1)
-        defer {
-            markLeaseDelta(modelID: entry.modelID, delta: -1)
-            // Crucial P0 finding: VoxCPM2 / FishSpeech / IndexTTS do not clear MLX pool internally.
-            MemoryProbe.clearMLXCache()
-            recordPeak(for: entry.modelID)
-        }
-        return try await body(provider)
     }
 
     public func withASRLease<T: Sendable>(
@@ -186,23 +170,53 @@ public actor ModelResourceManager {
         priority: TaskPriority = .background,
         body: @Sendable (any ASRProvider) async throws -> T
     ) async throws -> T {
-        guard entry.kind == .asr else {
-            throw ModelRuntimeError.modelKindMismatch(modelID: entry.modelID, expected: .asr, actual: entry.kind)
+        try await withLease(entry: entry, kind: .asr, priority: priority) { instance in
+            guard case .asr(let provider) = instance else {
+                throw ModelRuntimeError.modelKindMismatch(modelID: entry.modelID, expected: .asr, actual: entry.kind)
+            }
+            return try await body(provider)
         }
+    }
+
+    private func withLease<T: Sendable>(
+        entry: ModelRegistryEntry, kind: ModelKind, priority: TaskPriority,
+        body: (LoadedInstance) async throws -> T
+    ) async throws -> T {
+        guard entry.kind == kind else {
+            throw ModelRuntimeError.modelKindMismatch(modelID: entry.modelID, expected: kind, actual: entry.kind)
+        }
+        return try await withGPUTurn(priority: priority) {
+            let instance = try await ensureLoaded(entry: entry)
+            markLeaseDelta(modelID: entry.modelID, delta: 1)
+            defer {
+                markLeaseDelta(modelID: entry.modelID, delta: -1)
+                recordPeak(for: entry.modelID)
+            }
+            return try await body(instance)
+        }
+    }
+
+    func withGPUTurn<T: Sendable>(priority: TaskPriority, body: () async throws -> T) async throws -> T {
         try await acquireTurn(priority: priority)
         defer { releaseTurn() }
+        do {
+            try Task.checkCancellation()
+            let result = try await body()
+            leasesSinceClear += 1
+            if leasesSinceClear >= 8 || Memory.cacheMemory > Self.cacheClearThreshold {
+                clearCache()
+            }
+            return result
+        } catch {
+            clearCache()
+            throw error
+        }
+    }
 
-        let instance = try await ensureLoaded(entry: entry)
-        guard case .asr(let provider) = instance else {
-            throw ModelRuntimeError.modelKindMismatch(modelID: entry.modelID, expected: .asr, actual: entry.kind)
-        }
-        markLeaseDelta(modelID: entry.modelID, delta: 1)
-        defer {
-            markLeaseDelta(modelID: entry.modelID, delta: -1)
-            MemoryProbe.clearMLXCache()
-            recordPeak(for: entry.modelID)
-        }
-        return try await body(provider)
+    private func clearCache() {
+        MemoryProbe.clearMLXCache()
+        leasesSinceClear = 0
+        cacheClearCount += 1
     }
 
     /// Explicitly unloads all idle resident models and reclaims MLX GPU buffers.
@@ -214,7 +228,7 @@ public actor ModelResourceManager {
                 evictionCount += 1
             }
         }
-        MemoryProbe.clearMLXCache()
+        clearCache()
     }
 
     /// Validates that a locked-voice character has a committed timbre anchor whose on-disk SHA-256 matches.
@@ -250,6 +264,9 @@ public actor ModelResourceManager {
     private func acquireTurn(priority: TaskPriority) async throws {
         if Task.isCancelled { throw ModelRuntimeError.cancelled }
         if !gpuBusy {
+            #if os(macOS)
+            activity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Sonook local AI model inference")
+            #endif
             gpuBusy = true
             return
         }
@@ -272,6 +289,10 @@ public actor ModelResourceManager {
 
     private func releaseTurn() {
         guard !waiters.isEmpty else {
+            #if os(macOS)
+            if let activity { ProcessInfo.processInfo.endActivity(activity) }
+            activity = nil
+            #endif
             gpuBusy = false
             return
         }
@@ -315,10 +336,10 @@ public actor ModelResourceManager {
                 if let rec = loaded.removeValue(forKey: candidate.entry.modelID) {
                     await rec.instance.lifecycle.unload()
                     evictionCount += 1
+                    clearCache()
                 }
             }
         }
-        MemoryProbe.clearMLXCache()
 
         let url = URL(fileURLWithPath: entry.localPath)
         guard FileManager.default.fileExists(atPath: url.path) else {
