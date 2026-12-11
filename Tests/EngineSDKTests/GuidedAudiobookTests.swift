@@ -34,9 +34,14 @@ final class GuidedAudiobookTests: XCTestCase {
         let engine = try SonookEngine(workspaceRoot: root)
         let manuscript = root.appendingPathComponent("sample.txt")
         try "第一章 抵达\n车停了。\n第二章 重逢\n两人走向车站。".write(to: manuscript, atomically: true, encoding: .utf8)
-        let book = try await engine.openGuidedBook(sourceURL: manuscript, title: "sample", llmID: "llm", dubbingMode: .smart, format: .m4a)
+        let book = try await engine.openGuidedBook(sourceURL: manuscript, title: "sample", llmID: "llm", directorID: "director", dubbingMode: .smart, format: .m4a)
         let chapters = try await engine.listChapters(projectID: book.projectID)
         XCTAssertEqual(chapters.filter { $0.chapterNumber > 0 }.map(\.chapterNumber), [1, 2])
+        let reopened = try SonookEngine(workspaceRoot: root)
+        let reused = try await reopened.openGuidedBook(sourceURL: manuscript, title: "sample", llmID: "different", directorID: "different", dubbingMode: .speed, format: .wav)
+        XCTAssertEqual(reused.projectID, book.projectID)
+        XCTAssertEqual(reused.options.preferredLLMModelID, "llm")
+        XCTAssertEqual(reused.options.directorModelID, "director")
         let phase = try await engine.guidedState(book.projectID)?.phase
         XCTAssertEqual(phase, .preparing)
     }
@@ -139,6 +144,25 @@ final class GuidedAudiobookTests: XCTestCase {
         let afterScripts = try await engine.listScripts(projectID: id)
         XCTAssertEqual(afterCast, catalog)
         XCTAssertEqual(afterScripts, scripts)
+    }
+
+    func testLocalSelectableLanguageModelsDirectOriginalDialogue() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let small = env["SONOOK_TEST_TEXT_9B"], let large = env["SONOOK_TEST_QWEN4"],
+              let path = env["SONOOK_TEST_MODEL_PAIR_WORKSPACE"] else { throw XCTSkip("Requires both local text model fixtures") }
+        let root = URL(fileURLWithPath: path), engine = try SonookEngine(workspaceRoot: root)
+        _ = try await engine.registerModel(modelID: "text-9b", kind: .llm, providerID: "mlx-swift-lm", localPath: small, estimatedPeakMiB: 6144)
+        _ = try await engine.registerModel(modelID: "director-35b", kind: .llm, providerID: "omlx-qwen4-text", localPath: large, estimatedPeakMiB: 36000)
+        let source = root.appendingPathComponent("post.txt")
+        try "第一章 晴日\n许宁合上窗户，轻声说：“雨停了，我们出发吧。”".write(to: source, atomically: true, encoding: .utf8)
+        for director in ["text-9b", "director-35b"] {
+            let book = try await engine.openGuidedBook(sourceURL: source, title: director, llmID: "text-9b", directorID: director, dubbingMode: .smart, format: .m4a)
+            _ = try await engine.analyzeChapters(projectID: book.projectID)
+            let script = try await engine.listScripts(projectID: book.projectID).flatMap(\.segments)
+            let dialogue = try XCTUnwrap(script.first { $0.spokenText.contains("我们出发吧") })
+            XCTAssertNotEqual(dialogue.speakerID, "char_narrator")
+            XCTAssertNotNil(dialogue.direction.dubbingEngine)
+        }
     }
 
     func testLocalTwoChapterProduction() async throws {

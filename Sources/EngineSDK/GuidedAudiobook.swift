@@ -12,13 +12,13 @@ extension SonookEngine {
                                  dubbingMode: nil, format: format)
     }
 
-    public func openGuidedBook(sourceURL: URL, title: String, llmID: String, dubbingMode: DubbingMode,
+    public func openGuidedBook(sourceURL: URL, title: String, llmID: String, directorID: String? = nil, dubbingMode: DubbingMode,
                                format: ExportFormat) async throws -> ProjectRecord {
-        try await openGuidedBook(sourceURL: sourceURL, title: title, llmID: llmID, speechID: nil,
+        try await openGuidedBook(sourceURL: sourceURL, title: title, llmID: llmID, directorID: directorID, speechID: nil,
                                  dubbingMode: dubbingMode, format: format)
     }
 
-    private func openGuidedBook(sourceURL: URL, title: String, llmID: String, speechID: String?,
+    private func openGuidedBook(sourceURL: URL, title: String, llmID: String, directorID: String? = nil, speechID: String?,
                                 dubbingMode: DubbingMode?, format: ExportFormat) async throws -> ProjectRecord {
         guard sourceURL.isFileURL else { throw EngineSDKError.invalidInput("请选择本机书稿") }
         let draft = Self.newProject(name: title)
@@ -27,6 +27,7 @@ extension SonookEngine {
         if let existing = try await findReusableProject(projectName: title, rawSHA256: digest) { return existing.project }
         var project = draft
         project.options.preferredLLMModelID = llmID
+        project.options.directorModelID = directorID
         project.options.preferredMainTTSModelID = speechID
         project.options.guidedProduction = GuidedProduction(format: format, dubbingMode: dubbingMode)
         try Task.checkCancellation()
@@ -46,8 +47,8 @@ extension SonookEngine {
         }
         if dubbingMode == .smart {
             let llm = try await resolveModelEntry(explicitID: llmID, kind: .llm)
-            guard llm.providerID == "omlx-qwen4-text" else {
-                throw EngineSDKError.modelNotConfigured("智能档需要本地 Qwen4 分析模型。")
+            guard ["omlx-qwen4-text", "mlx-swift-lm"].contains(llm.providerID) else {
+                throw EngineSDKError.modelNotConfigured("请选择已登记的本地 MLX 导演模型。")
             }
         }
         let breeze = try required("breeze-tts-mlx", preferredID: "Breeze-TTS-2-mlx-8bit", name: "Breeze")
@@ -85,7 +86,7 @@ extension SonookEngine {
         var completed = Set(state.completedChapterIDs)
         guard state.phase != .complete, state.phase != .audition else { return nil }
         if let mode = state.dubbingMode, project.options.preferredAuditionTTSModelID == nil {
-            let models = try await dubbingModels(for: mode, llmID: project.options.preferredLLMModelID)
+            let models = try await dubbingModels(for: mode, llmID: project.options.directorModelID ?? project.options.preferredLLMModelID)
             project.options.preferredAuditionTTSModelID = models.reference
             project.options.preferredMainTTSModelID = models.main
             try await store.saveProject(project)

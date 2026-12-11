@@ -80,7 +80,7 @@ sonook model register --id qwen3-asr --kind asr --provider qwen3-asr-mlx --path 
 sonook model list
 ```
 
-Mac 版支持在设置中添加本地模型。智能档由本机 Qwen4（oMLX）逐句导演，Breeze TTS 2 负责角色参考音和特殊情绪对白，VoxCPM2 负责旁白和普通对白。可先听角色朗读书中原句，再确认录制；一章完成即可播放。Breeze 权重采用 BreezeBlue 研究与非商业许可。[分章制作与实测](docs/adr/0008-guided-book-production.md)
+Mac 版支持在设置中添加本地模型。新书可分别选择 Qwen3.5 9B 或 Qwen4 35B-A3B 进行文本分析与逐句导演，续做沿用本书原先的选择。智能档中，Breeze TTS 2 负责角色参考音和特殊情绪对白，VoxCPM2 负责旁白和普通对白。可先听角色朗读书中原句，再确认录制；一章完成即可播放。Breeze 权重采用 BreezeBlue 研究与非商业许可。[分章制作与实测](docs/adr/0008-guided-book-production.md)
 
 直接把任意 TXT、Markdown 或 EPUB 文件传给 `sonook`，它会在原文同级创建 `<书名>_sonook/` 文件夹（可用 `--out <目录>` 覆盖），自动识别「卷 + 章」层级结构并按五阶段实时显示进度，默认逐章导出通用可播的 M4A（检测到分卷时自动按 `01_第一卷_xxx/001_第一章_xxx.m4a` 分目录归档，无分卷时直接平铺逐章存放），同时生成时间轴、角色声卡和 `verify-report.json`。重复执行同一命令会自动续跑已有工程，复用已完成的分析与合成缓存。
 

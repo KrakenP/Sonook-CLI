@@ -76,6 +76,28 @@ public struct NarrativeChapterOutput: Equatable, Sendable {
     }
 }
 
+public enum NarrativeModelRole: Sendable { case analysis, direction }
+
+/// A separate director is optional. The runtime schedules each role within the same memory budget.
+public struct NarrativeModels: Sendable {
+    public typealias Call = @Sendable (NarrativeModelRole, LLMRequest) async throws -> String
+    let call: Call
+
+    public init(call: @escaping Call) { self.call = call }
+
+    public init(provider: any LLMProvider) {
+        self.init { _, request in try await Self.generate(request, with: provider) }
+    }
+
+    public static func generate(_ request: LLMRequest, with provider: any LLMProvider) async throws -> String {
+        var request = request
+        if provider.capabilities.parameters["repetition_penalty"] == nil {
+            request.parameters.removeValue(forKey: "repetition_penalty")
+        }
+        return try await provider.generate(request).text
+    }
+}
+
 public enum NarrativeAnalyzer: Sendable {
     public static func defaultNarratorCard() -> CharacterVoiceCard {
         CharacterVoiceCard(
@@ -116,6 +138,27 @@ public enum NarrativeAnalyzer: Sendable {
         selectDubbingEngine: Bool = false,
         stderrLog: @Sendable (String) -> Void = { _ in }
     ) async throws -> NarrativeChapterOutput {
+        try await analyzeChapter(projectID: projectID, chapterNumber: chapterNumber, chapterText: chapterText,
+            units: units, existingCatalog: existingCatalog, models: NarrativeModels(provider: llmProvider),
+            seed: seed, chapterID: chapterID, sourceDocumentRevision: sourceDocumentRevision, priorMemories: priorMemories,
+            maxRosterSize: maxRosterSize, selectDubbingEngine: selectDubbingEngine, stderrLog: stderrLog)
+    }
+
+    public static func analyzeChapter(
+        projectID: String,
+        chapterNumber: Int,
+        chapterText: String,
+        units: [NarrativeUnitInput],
+        existingCatalog: CharacterVoiceCatalog?,
+        models: NarrativeModels,
+        seed: UInt64 = 42,
+        chapterID: String? = nil,
+        sourceDocumentRevision: String = "rev_1",
+        priorMemories: [ChapterMemoryRecord] = [],
+        maxRosterSize: Int = 20,
+        selectDubbingEngine: Bool = false,
+        stderrLog: @Sendable (String) -> Void = { _ in }
+    ) async throws -> NarrativeChapterOutput {
         guard existingCatalog?.projectID == nil || existingCatalog?.projectID == projectID,
               chapterNumber >= 0, Set(units.map(\.index)).count == units.count else { throw NarrativeError.inconsistentInput }
         var catalog = existingCatalog ?? CharacterVoiceCatalog(projectID: projectID, cards: [defaultNarratorCard()])
@@ -123,9 +166,8 @@ public enum NarrativeAnalyzer: Sendable {
             catalog = try catalog.merging(incomingCards: [defaultNarratorCard()])
         }
 
-        let supportsRepetitionPenalty = llmProvider.capabilities.parameters["repetition_penalty"] != nil
         func generate(_ prompt: String, tokens: Int, temperature: Double = 0.0,
-                      repetitionPenalty: Double? = nil, seedOffset: UInt64 = 0) async throws -> String {
+                      repetitionPenalty: Double? = nil, seedOffset: UInt64 = 0, role: NarrativeModelRole = .analysis) async throws -> String {
             var params: [String: String] = [
                 "temperature": String(temperature),
                 "seed": String(seed &+ seedOffset),
@@ -133,10 +175,10 @@ public enum NarrativeAnalyzer: Sendable {
                 "max_tokens": String(tokens),
                 "system_prompt": "你是中文有声书分析引擎。只输出符合字段要求的 JSON 对象。"
             ]
-            if let repetitionPenalty, supportsRepetitionPenalty {
+            if let repetitionPenalty {
                 params["repetition_penalty"] = String(repetitionPenalty)
             }
-            return try await llmProvider.generate(.init(prompt: prompt, parameters: params)).text
+            return try await models.call(role, .init(prompt: prompt, parameters: params))
         }
         let history = ChapterMemoryTracker(priorMemories, before: chapterNumber, projectID: projectID)
         let profileCards = history.selectRelevantRoster(catalog: catalog, chapterText: chapterText, maxCharacters: maxRosterSize)
@@ -170,7 +212,7 @@ public enum NarrativeAnalyzer: Sendable {
                               chapter: chapterNumber,
                               text: chapterText,
                               priorMemory: memoryPrompt,
-                              generate: generate,
+                              generate: { try await generate($0, tokens: $1, temperature: $2, repetitionPenalty: $3, seedOffset: $4) },
                               stderrLog: stderrLog
                           ) {
                     stderrLog("[Narrative] ch\(chapterNumber) recovered \(chunked.characters.count) character profile(s) via chunked extraction")
@@ -245,7 +287,7 @@ public enum NarrativeAnalyzer: Sendable {
                     """
             }
             let prompt = attributionPrompt(for: dialogueIndices)
-            let raw = try await generate(prompt, tokens: 1600)
+            let raw = try await generate(prompt, tokens: 1600, role: .direction)
             let first = try? decodeObject(raw) as AttributionPayload
             let items: [AttributionPayload.Item]
             if selectDubbingEngine {
@@ -254,7 +296,7 @@ public enum NarrativeAnalyzer: Sendable {
                     stderrLog("[Narrative] ch\(chapterNumber) repairing \(missing.count) dialogue attribution(s) at offset \(batchStart)")
                     let repair = attributionPrompt(for: missing)
                     let text = try await generate("只补全指定编号，每句必须填写 tts 和具体的 style_instruction。\n\n" + repair,
-                                                  tokens: 2600, temperature: 0.2, repetitionPenalty: 1.12, seedOffset: 1)
+                                                  tokens: 2600, temperature: 0.2, repetitionPenalty: 1.12, seedOffset: 1, role: .direction)
                     return try? decodeObject(text) as AttributionPayload
                 }
             } else if let first {
@@ -262,7 +304,7 @@ public enum NarrativeAnalyzer: Sendable {
             } else {
                 stderrLog("[Narrative] ch\(chapterNumber) attribution batch at offset \(batchStart) invalid JSON; retrying with 2600 tokens...")
                 let text = try await generate("请确保输出完整闭合的单行 JSON 对象。\n\n" + prompt,
-                                              tokens: 2600, temperature: 0.2, repetitionPenalty: 1.12, seedOffset: 1)
+                                              tokens: 2600, temperature: 0.2, repetitionPenalty: 1.12, seedOffset: 1, role: .direction)
                 items = (try? decodeObject(text) as AttributionPayload)?.attributions ?? []
             }
             let dialogueIndexSet = Set(dialogueIndices)

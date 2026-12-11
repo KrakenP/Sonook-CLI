@@ -90,6 +90,7 @@ public struct ProductionOptions: Codable, Equatable, Sendable {
     public var ambientTrack: AmbientTrackSpec?
     public var guidedProduction: GuidedProduction?
     public var preferredLLMModelID: String?
+    public var directorModelID: String?
     public var preferredAuditionTTSModelID: String?
     public var preferredMainTTSModelID: String?
     public var preferredASRModelID: String?
@@ -98,6 +99,7 @@ public struct ProductionOptions: Codable, Equatable, Sendable {
         ambientAudioEnabled: Bool = false,
         ambientTrack: AmbientTrackSpec? = nil,
         preferredLLMModelID: String? = nil,
+        directorModelID: String? = nil,
         preferredAuditionTTSModelID: String? = nil,
         preferredMainTTSModelID: String? = nil,
         preferredASRModelID: String? = nil
@@ -105,6 +107,7 @@ public struct ProductionOptions: Codable, Equatable, Sendable {
         self.ambientAudioEnabled = ambientAudioEnabled
         self.ambientTrack = ambientTrack
         self.preferredLLMModelID = preferredLLMModelID
+        self.directorModelID = directorModelID
         self.preferredAuditionTTSModelID = preferredAuditionTTSModelID
         self.preferredMainTTSModelID = preferredMainTTSModelID
         self.preferredASRModelID = preferredASRModelID
@@ -116,6 +119,7 @@ public struct ProductionOptions: Codable, Equatable, Sendable {
         case ambientAudioEnabled = "ambient_audio_enabled"
         case ambientTrack = "ambient_track"
         case preferredLLMModelID = "preferred_llm_model_id"
+        case directorModelID = "director_model_id"
         case preferredAuditionTTSModelID = "preferred_audition_tts_model_id"
         case preferredMainTTSModelID = "preferred_main_tts_model_id"
         case preferredASRModelID = "preferred_asr_model_id"
@@ -128,6 +132,7 @@ public struct ProductionOptions: Codable, Equatable, Sendable {
         self.ambientAudioEnabled = try c.decodeIfPresent(Bool.self, forKey: .ambientAudioEnabled) ?? false
         self.ambientTrack = try c.decodeIfPresent(AmbientTrackSpec.self, forKey: .ambientTrack)
         self.preferredLLMModelID = try c.decodeIfPresent(String.self, forKey: .preferredLLMModelID)
+        self.directorModelID = try c.decodeIfPresent(String.self, forKey: .directorModelID)
         self.preferredAuditionTTSModelID = try c.decodeIfPresent(String.self, forKey: .preferredAuditionTTSModelID)
         self.preferredMainTTSModelID = try c.decodeIfPresent(String.self, forKey: .preferredMainTTSModelID)
         self.preferredASRModelID = try c.decodeIfPresent(String.self, forKey: .preferredASRModelID)
@@ -296,6 +301,8 @@ public struct AssetProvenance: Codable, Equatable, Sendable {
     public var providerID: String?
     public var modelID: String?
     public var modelRevision: String?
+    public var directorModelID: String?
+    public var directorModelRevision: String?
     public var inputFingerprint: String?
 
     public init(
@@ -307,6 +314,8 @@ public struct AssetProvenance: Codable, Equatable, Sendable {
         providerID: String? = nil,
         modelID: String? = nil,
         modelRevision: String? = nil,
+        directorModelID: String? = nil,
+        directorModelRevision: String? = nil,
         inputFingerprint: String? = nil
     ) {
         self.sourceDocumentRevision = sourceDocumentRevision
@@ -317,6 +326,8 @@ public struct AssetProvenance: Codable, Equatable, Sendable {
         self.providerID = providerID
         self.modelID = modelID
         self.modelRevision = modelRevision
+        self.directorModelID = directorModelID
+        self.directorModelRevision = directorModelRevision
         self.inputFingerprint = inputFingerprint
     }
 
@@ -329,6 +340,8 @@ public struct AssetProvenance: Codable, Equatable, Sendable {
         case providerID = "provider_id"
         case modelID = "model_id"
         case modelRevision = "model_revision"
+        case directorModelID = "director_model_id"
+        case directorModelRevision = "director_model_revision"
         case inputFingerprint = "input_fingerprint"
     }
 }

@@ -135,6 +135,13 @@ extension SonookEngine {
             kind: .llm
         )
 
+        let director: ModelRegistryEntry
+        if let id = project.options.directorModelID, id != llmEntry.modelID {
+            director = try await resolveModelEntry(explicitID: id, kind: .llm)
+        } else {
+            director = llmEntry
+        }
+
         var catalog = try await store.loadCatalog(projectID: projectID)
 
         // When resuming an existing project (`skipExistingScripts == true`), reuse intact analyzed scripts
@@ -195,132 +202,146 @@ extension SonookEngine {
         let storeRef = store
         let cachedMap = cachedSummariesByChapterID
         let analysisBatch: (CharacterVoiceCatalog, [ChapterAnalysisSummary])
-        do {
-            analysisBatch = try await runtime.withLLMLease(entry: llmEntry, priority: .background) { provider in
-                var rollingCatalog = initialCatalog
-                var rollingMemories = initialMemories
-                var batchSummaries: [ChapterAnalysisSummary] = []
+        let analyze: @Sendable (NarrativeModels) async throws -> (CharacterVoiceCatalog, [ChapterAnalysisSummary]) = { models in
+            var rollingCatalog = initialCatalog
+            var rollingMemories = initialMemories
+            var batchSummaries: [ChapterAnalysisSummary] = []
 
-                for (index, chapter) in selectedChapters.enumerated() {
-                    try Task.checkCancellation()
-                    if let cached = cachedMap[chapter.chapterID] {
-                        batchSummaries.append(cached)
-                        onEvent?(.init(stage: .analyzing, chapterID: chapter.chapterID, subphase: "chapter_analyzed", completed: index + 1, total: selectedChapters.count,
-                                       message: "第 \(chapter.chapterNumber) 章已复用分析缓存"))
-                        continue
-                    }
-                    onEvent?(.init(stage: .analyzing, completed: index, total: selectedChapters.count,
-                                   message: "正在分析第 \(chapter.chapterNumber) 章"))
-                    progress("[Analyze] Segmenting \(chapter.chapterID) (\(chapter.title))...")
-                    let (slice, directedUnits) = try DirectorSegmenter.segmentChapter(
-                        chapter: chapter,
-                        normalizedDocumentUTF8: normalizedUTF8,
-                        maxCharacters: maxCharacters
-                    )
-                    let narrativeUnits = directedUnits.map {
-                        NarrativeUnitInput(
-                            index: $0.index,
-                            segmentID: $0.segmentID,
-                            sourceText: $0.sourceText,
-                            spokenText: $0.spokenText,
-                            isQuotedDialogue: $0.isQuotedDialogue
-                        )
-                    }
-                    let spoilerFreeMemories = rollingMemories.filter { $0.chapterNumber < chapter.chapterNumber }
-                    progress("[Analyze] Running deterministic LLM (\(llmEntry.modelID), seed=\(seed), priorMemories=\(spoilerFreeMemories.count)) on \(chapter.chapterID) (\(directedUnits.count) units)...")
-                    let output = try await NarrativeAnalyzer.analyzeChapter(
-                        projectID: projectID,
-                        chapterNumber: chapter.chapterNumber,
-                        chapterText: slice.text,
-                        units: narrativeUnits,
-                        existingCatalog: rollingCatalog,
-                        llmProvider: provider,
-                        seed: seed,
-                        chapterID: chapter.chapterID,
-                        sourceDocumentRevision: chapter.sourceDocumentRevision,
-                        priorMemories: spoilerFreeMemories,
-                        maxRosterSize: 20,
-                        selectDubbingEngine: project.options.guidedProduction?.dubbingMode == .smart,
-                        stderrLog: progress
-                    )
-                    rollingCatalog = output.catalog
-                    if let newMemory = output.chapterMemory {
-                        rollingMemories.removeAll { $0.chapterID == newMemory.chapterID }
-                        rollingMemories.append(newMemory)
-                    }
-
-                    let directorAnalysis = NarrativeAnalysisResult(
-                        catalog: output.catalog,
-                        attributions: output.attributions.map {
-                            AttributedUnit(
-                                index: $0.index,
-                                speakerID: $0.speakerID,
-                                emotion: $0.emotion,
-                                styleInstruction: $0.styleInstruction,
-                                dubbingEngine: $0.dubbingEngine,
-                                pauseAfterMs: $0.pauseAfterMs,
-                                confidence: $0.confidence,
-                                evidence: $0.evidence,
-                                needsReviewReason: $0.needsReviewReason
-                            )
-                        },
-                        proposedStages: output.proposedStagesByCharacterID,
-                        autoAttributedCount: output.autoAttributedCount,
-                        needsReviewCount: output.needsReviewCount
-                    )
-
-                    let priorRevision = try await storeRef.loadScript(projectID: projectID, chapterID: chapter.chapterID)?.scriptRevision ?? 0
-                    guard priorRevision < Int.max else { throw EngineSDKError.invalidInput("Chapter script revision overflow") }
-                    let (scriptDoc, coverage) = try ScriptDirector.buildScript(
-                        chapter: chapter,
-                        slice: slice,
-                        units: directedUnits,
-                        analysis: directorAnalysis,
-                        scriptRevision: priorRevision + 1
-                    )
-
-                    // Persist incrementally after each chapter so a late failure never loses completed chapters!
-                    try await storeRef.saveCatalog(output.catalog)
-                    try await storeRef.saveScript(scriptDoc, projectID: projectID)
-                    if let chapterMemory = output.chapterMemory {
-                        try await storeRef.saveChapterMemory(chapterMemory)
-                    }
-                    let scriptBytes = try enc.encode(scriptDoc)
-                    let scriptAsset = try await storeRef.commitBytes(
-                        scriptBytes,
-                        projectID: projectID,
-                        kind: .scriptSnapshot,
-                        fileExtension: "json",
-                        sampleRate: nil,
-                        frameCount: nil,
-                        provenance: AssetProvenance(
-                            sourceDocumentRevision: scriptDoc.sourceDocumentRevision,
-                            chapterID: scriptDoc.chapterID,
-                            scriptRevision: scriptDoc.scriptRevision,
-                            providerID: llmEntry.providerID,
-                            modelID: llmEntry.modelID,
-                            modelRevision: llmEntry.revision
-                        )
-                    )
-                    let dialogueCount = scriptDoc.segments.filter { $0.speakerID != "char_narrator" }.count
-                    let proposedCount = output.proposedStagesByCharacterID.values.reduce(0) { $0 + $1.count }
-                    batchSummaries.append(ChapterAnalysisSummary(
-                        chapterID: chapter.chapterID,
-                        chapterNumber: chapter.chapterNumber,
-                        title: chapter.title,
-                        segmentCount: scriptDoc.segments.count,
-                        dialogueSegmentCount: dialogueCount,
-                        autoAttributedCount: output.autoAttributedCount,
-                        needsReviewCount: output.needsReviewCount,
-                        coverageRatio: coverage.coverageRatio,
-                        scriptAssetID: scriptAsset.assetID,
-                        proposedStagesCount: proposedCount
-                    ))
+            for (index, chapter) in selectedChapters.enumerated() {
+                try Task.checkCancellation()
+                if let cached = cachedMap[chapter.chapterID] {
+                    batchSummaries.append(cached)
                     onEvent?(.init(stage: .analyzing, chapterID: chapter.chapterID, subphase: "chapter_analyzed", completed: index + 1, total: selectedChapters.count,
-                                   message: "第 \(chapter.chapterNumber) 章完成，\(scriptDoc.segments.count) 个片段，已识别 \(output.catalog.cards.count) 个角色"))
+                                   message: "第 \(chapter.chapterNumber) 章已复用分析缓存"))
+                    continue
                 }
-                let finalCatalog = rollingCatalog ?? CharacterVoiceCatalog(projectID: projectID, revision: 1, cards: [NarrativeAnalyzer.defaultNarratorCard()])
-                return (finalCatalog, batchSummaries)
+                onEvent?(.init(stage: .analyzing, completed: index, total: selectedChapters.count,
+                               message: "正在分析第 \(chapter.chapterNumber) 章"))
+                progress("[Analyze] Segmenting \(chapter.chapterID) (\(chapter.title))...")
+                let (slice, directedUnits) = try DirectorSegmenter.segmentChapter(
+                    chapter: chapter,
+                    normalizedDocumentUTF8: normalizedUTF8,
+                    maxCharacters: maxCharacters
+                )
+                let narrativeUnits = directedUnits.map {
+                    NarrativeUnitInput(
+                        index: $0.index,
+                        segmentID: $0.segmentID,
+                        sourceText: $0.sourceText,
+                        spokenText: $0.spokenText,
+                        isQuotedDialogue: $0.isQuotedDialogue
+                    )
+                }
+                let spoilerFreeMemories = rollingMemories.filter { $0.chapterNumber < chapter.chapterNumber }
+                progress("[Analyze] Running deterministic LLM (\(llmEntry.modelID), seed=\(seed), priorMemories=\(spoilerFreeMemories.count)) on \(chapter.chapterID) (\(directedUnits.count) units)...")
+                let output = try await NarrativeAnalyzer.analyzeChapter(
+                    projectID: projectID,
+                    chapterNumber: chapter.chapterNumber,
+                    chapterText: slice.text,
+                    units: narrativeUnits,
+                    existingCatalog: rollingCatalog,
+                    models: models,
+                    seed: seed,
+                    chapterID: chapter.chapterID,
+                    sourceDocumentRevision: chapter.sourceDocumentRevision,
+                    priorMemories: spoilerFreeMemories,
+                    maxRosterSize: 20,
+                    selectDubbingEngine: project.options.guidedProduction?.dubbingMode == .smart,
+                    stderrLog: progress
+                )
+                rollingCatalog = output.catalog
+                if let newMemory = output.chapterMemory {
+                    rollingMemories.removeAll { $0.chapterID == newMemory.chapterID }
+                    rollingMemories.append(newMemory)
+                }
+
+                let directorAnalysis = NarrativeAnalysisResult(
+                    catalog: output.catalog,
+                    attributions: output.attributions.map {
+                        AttributedUnit(
+                            index: $0.index,
+                            speakerID: $0.speakerID,
+                            emotion: $0.emotion,
+                            styleInstruction: $0.styleInstruction,
+                            dubbingEngine: $0.dubbingEngine,
+                            pauseAfterMs: $0.pauseAfterMs,
+                            confidence: $0.confidence,
+                            evidence: $0.evidence,
+                            needsReviewReason: $0.needsReviewReason
+                        )
+                    },
+                    proposedStages: output.proposedStagesByCharacterID,
+                    autoAttributedCount: output.autoAttributedCount,
+                    needsReviewCount: output.needsReviewCount
+                )
+
+                let priorRevision = try await storeRef.loadScript(projectID: projectID, chapterID: chapter.chapterID)?.scriptRevision ?? 0
+                guard priorRevision < Int.max else { throw EngineSDKError.invalidInput("Chapter script revision overflow") }
+                let (scriptDoc, coverage) = try ScriptDirector.buildScript(
+                    chapter: chapter,
+                    slice: slice,
+                    units: directedUnits,
+                    analysis: directorAnalysis,
+                    scriptRevision: priorRevision + 1
+                )
+
+                // Persist incrementally after each chapter so a late failure never loses completed chapters!
+                try await storeRef.saveCatalog(output.catalog)
+                try await storeRef.saveScript(scriptDoc, projectID: projectID)
+                if let chapterMemory = output.chapterMemory {
+                    try await storeRef.saveChapterMemory(chapterMemory)
+                }
+                let scriptBytes = try enc.encode(scriptDoc)
+                let scriptAsset = try await storeRef.commitBytes(
+                    scriptBytes,
+                    projectID: projectID,
+                    kind: .scriptSnapshot,
+                    fileExtension: "json",
+                    sampleRate: nil,
+                    frameCount: nil,
+                    provenance: AssetProvenance(
+                        sourceDocumentRevision: scriptDoc.sourceDocumentRevision,
+                        chapterID: scriptDoc.chapterID,
+                        scriptRevision: scriptDoc.scriptRevision,
+                        providerID: llmEntry.providerID,
+                        modelID: llmEntry.modelID,
+                        modelRevision: llmEntry.revision,
+                        directorModelID: director.modelID, directorModelRevision: director.revision
+                    )
+                )
+                let dialogueCount = scriptDoc.segments.filter { $0.speakerID != "char_narrator" }.count
+                let proposedCount = output.proposedStagesByCharacterID.values.reduce(0) { $0 + $1.count }
+                batchSummaries.append(ChapterAnalysisSummary(
+                    chapterID: chapter.chapterID,
+                    chapterNumber: chapter.chapterNumber,
+                    title: chapter.title,
+                    segmentCount: scriptDoc.segments.count,
+                    dialogueSegmentCount: dialogueCount,
+                    autoAttributedCount: output.autoAttributedCount,
+                    needsReviewCount: output.needsReviewCount,
+                    coverageRatio: coverage.coverageRatio,
+                    scriptAssetID: scriptAsset.assetID,
+                    proposedStagesCount: proposedCount
+                ))
+                onEvent?(.init(stage: .analyzing, chapterID: chapter.chapterID, subphase: "chapter_analyzed", completed: index + 1, total: selectedChapters.count,
+                               message: "第 \(chapter.chapterNumber) 章完成，\(scriptDoc.segments.count) 个片段，已识别 \(output.catalog.cards.count) 个角色"))
+            }
+            let finalCatalog = rollingCatalog ?? CharacterVoiceCatalog(projectID: projectID, revision: 1, cards: [NarrativeAnalyzer.defaultNarratorCard()])
+            return (finalCatalog, batchSummaries)
+        }
+        do {
+            if director.modelID == llmEntry.modelID {
+                analysisBatch = try await runtime.withLLMLease(entry: llmEntry) { provider in
+                    try await analyze(NarrativeModels(provider: provider))
+                }
+            } else {
+                let runtime = self.runtime
+                analysisBatch = try await analyze(NarrativeModels { role, request in
+                    let entry = role == .analysis ? llmEntry : director
+                    return try await runtime.withLLMLease(entry: entry) { provider in
+                        try await NarrativeModels.generate(request, with: provider)
+                    }
+                })
             }
         } catch {
             await runtime.unloadAllIdle()

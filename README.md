@@ -80,7 +80,7 @@ sonook model register --id qwen3-asr --kind asr --provider qwen3-asr-mlx --path 
 sonook model list
 ```
 
-The Mac app can import local models in Settings. Smart dubbing uses local Qwen4 (oMLX) to direct each line, Breeze TTS 2 for voice references and expressive dialogue, and VoxCPM2 for narration and ordinary speech. Audition the cast on lines from the manuscript before recording. Finished chapters are playable while later chapters are in production. Breeze weights carry the BreezeBlue Research and Non-Commercial License. [Guided production and benchmark](docs/adr/0008-guided-book-production.md)
+The Mac app can import local models in Settings. New books can use Qwen3.5 9B or Qwen4 35B-A3B for text analysis and line direction independently. A book retains both choices when resumed. Smart dubbing uses Breeze TTS 2 for voice references and expressive dialogue, and VoxCPM2 for narration and ordinary speech. Audition the cast on lines from the manuscript before recording. Finished chapters are playable while later chapters are in production. Breeze weights carry the BreezeBlue Research and Non-Commercial License. [Guided production and benchmark](docs/adr/0008-guided-book-production.md)
 
 Pass any TXT, Markdown or EPUB file directly to `sonook`. It creates a `<title>_sonook/` folder right next to your text file (override with `--out <dir>`), automatically detects volume + chapter hierarchies, runs the local models with live five-stage progress, and exports per-chapter M4A files (grouped into ordered volume folders when volumes exist, or flat chapter files otherwise) alongside timelines, character voice cards and `verify-report.json`. Re-running the same command resumes the existing project and reuses cached analysis and audio.
 
