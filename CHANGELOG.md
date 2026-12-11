@@ -2,6 +2,7 @@
 
 ## Unreleased — Guided audiobook production
 
+- Mac Settings and `sonook model download` now offer Qwen4 MTP (`qwen4`) and Breeze TTS 2 8-bit (`breeze`) from both ModelScope and Hugging Face.
 - The Mac workflow prepares a cast from the manuscript, saves the approved voices and makes each completed chapter playable. Books retain their selected models when resumed.
 - Smart dubbing uses Qwen4 for direction, Breeze for voice references and expressive lines, and VoxCPM2 for narration and ordinary dialogue. Compatible VoxCPM2 requests run in batches. The Qwen4 greedy path verifies speculative tokens with the original model.
 - A malformed or incomplete director response now retries the affected dialogue while retaining valid lines. A reproduction of the chapter 13 interruption completed analysis of chapters 13–15 after the fix.

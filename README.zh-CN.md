@@ -60,10 +60,13 @@ sonook doctor
 
 在开发分支上，也可以运行 `swift build -c release` 和 `export PATH="$PWD/.build/release:$PATH"`，直接使用源码目录中的 CLI。尚未包含安装脚本的版本也能使用下方的分步制作命令。
 
-用下面的命令可以从 ModelScope 下载并自动注册四个推荐模型。要从 Hugging Face 下载，加上 `--source huggingface`。中断后重跑同一命令即可续传。模型默认保存在 `<工作区>/models/<模型 ID>/`，也可以用 `--out <目录>` 指定模型目录。
+用下面的命令可以从 ModelScope 下载并自动注册推荐模型。要从 Hugging Face 下载，加上 `--source huggingface`。中断后重跑同一命令即可续传。模型默认保存在 `<工作区>/models/<模型 ID>/`，也可以用 `--out <目录>` 指定模型目录。
+
+传统 CLI 工作流使用第一条命令，Mac 智能档使用第二条，两者共享 VoxCPM2 与 ASR。
 
 ```sh
 for slot in llm vd tts asr; do sonook model download "$slot" || break; done
+for slot in qwen4 breeze tts asr; do sonook model download "$slot" || break; done
 ```
 
 如果本机已有权重，可以直接注册现有目录。各目录应包含模型配置、相应 Provider 需要的分词器文件和权重。[模型来源与许可](docs/THIRD_PARTY_LICENSES.md)

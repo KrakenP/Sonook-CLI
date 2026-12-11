@@ -166,7 +166,7 @@ struct SonookCLI {
           sonook model register --id <model-id> --kind <llm|tts|asr> --provider <provider-id> --path <dir>
                                 [--license <spdx>] [--quant <tag>] [--peak-mib <n>] [--workspace <dir>] [--json]
           sonook model list [--kind <llm|tts|asr>] [--workspace <dir>] [--json]
-          sonook model download <llm|vd|tts|asr|model-id> [--source modelscope|huggingface] [--out <dir>] [--workspace <dir>] [--json]
+          sonook model download <qwen4|breeze|tts|asr|llm|vd|model-id> [--source modelscope|huggingface] [--out <dir>] [--workspace <dir>] [--json]
           sonook model remove <model-id> [--workspace <dir>] [--json]
 
           sonook import <file> --project <id> [--encoding utf-8|utf-16le|utf-16be|gb18030] [--format txt|markdown|epub] [--workspace <dir>] [--json]

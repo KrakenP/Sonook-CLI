@@ -27,24 +27,27 @@ import Testing
 
     @Test func recommendedModelsMapBothSourcesToTheCorrectRuntimeSlot() throws {
         let models = RecommendedModelCatalog.defaultModels
-        #expect(models.map(\.id) == ["llm", "vd", "tts", "asr"])
-        #expect(models.map(\.defaultModelID) == ["qwen3.5-9b", "qwen3-vd", "voxcpm2-8bit", "qwen3-asr"])
-        #expect(models.map(\.kind) == [.llm, .tts, .tts, .asr])
-        #expect(models.map(\.providerID) == ["mlx-swift-lm", "qwen3-tts-voice-design", "voxcpm2-mlx", "qwen3-asr-mlx"])
-        #expect(models.map(\.estimatedPeakMiB) == [6144, 11264, 10752, 4608])
-        #expect(models.map(\.approximateDiskGiB) == [5.5, 4.4, 3.3, 4.5])
-        #expect(models.map(\.quantization) == ["4bit", "bf16", "8bit", "bf16"])
-        for source in ModelDownloadSource.allCases {
-            #expect(models.map { $0.repoID(for: source) } == [
-                "mlx-community/Qwen3.5-9B-MLX-4bit", "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16",
-                "mlx-community/VoxCPM2-8bit", "Qwen/Qwen3-ASR-1.7B"
-            ])
+        let slots = Dictionary(uniqueKeysWithValues: models.map { ($0.id, $0) })
+        #expect(Set(slots.keys) == ["qwen4", "breeze", "tts", "asr", "llm", "vd"])
+        let smartDirector = try #require(slots["qwen4"])
+        let breeze = try #require(slots["breeze"])
+        #expect(smartDirector.defaultModelID == "Qwen4-35B-A3B-oQ4e-mtp" && smartDirector.providerID == "omlx-qwen4-text" && smartDirector.kind == .llm)
+        #expect(breeze.defaultModelID == "Breeze-TTS-2-mlx-8bit" && breeze.providerID == "breeze-tts-mlx" && breeze.kind == .tts)
+        #expect(breeze.license == "BreezeBlue Research and Non-Commercial License")
+        #expect(smartDirector.requiredFileHints.contains("tiktoken.model"))
+        #expect(breeze.requiredFileHints.contains("audio_tokenizer/model.safetensors"))
+        let repositories = ["qwen4": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp", "breeze": "mlx-community/Breeze-TTS-2-mlx-8bit",
+                            "llm": "mlx-community/Qwen3.5-9B-MLX-4bit", "vd": "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16",
+                            "tts": "mlx-community/VoxCPM2-8bit", "asr": "Qwen/Qwen3-ASR-1.7B"]
+        for model in models {
+            for source in ModelDownloadSource.allCases { #expect(model.repoID(for: source) == repositories[model.id]) }
         }
         for model in models {
             let alias = ModelRegistryEntry(modelID: "local", kind: model.kind, providerID: model.providerID,
                 localPath: "local", estimatedPeakBytes: 1, registeredAtISO8601: "today")
             #expect(models.filter { $0.matches(alias) } == [model])
-            #expect(model.license == "Apache-2.0" && !model.requiredFileHints.isEmpty)
+            #expect(model.id == "breeze" || model.license == "Apache-2.0")
+            #expect(!model.requiredFileHints.isEmpty && model.estimatedPeakMiB > 0 && model.approximateDiskGiB > 0)
             try checkWireFormat(model, keys: ["id", "default_model_id", "display_name", "role_summary", "kind", "provider_id",
                 "quantization", "license", "estimated_peak_mib", "approximate_disk_gib", "hugging_face_repo_id", "model_scope_repo_id", "required_file_hints"])
         }

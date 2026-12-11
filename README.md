@@ -62,8 +62,11 @@ For a development checkout, run `swift build -c release` and `export PATH="$PWD/
 
 Download and register the recommended models from ModelScope with the commands below. To use Hugging Face, add `--source huggingface`. Repeating a command resumes an interrupted download. The default destination is `<workspace>/models/<model-id>/`. Use `--out <dir>` to choose the model directory.
 
+For the classic CLI workflow use the first command. For Mac Smart dubbing use the second. The two workflows share VoxCPM2 and ASR.
+
 ```sh
 for slot in llm vd tts asr; do sonook model download "$slot" || break; done
+for slot in qwen4 breeze tts asr; do sonook model download "$slot" || break; done
 ```
 
 If the weights are already on disk, register the existing directories. Each directory must include the configuration, tokenizer assets required by that provider and weights. [Model cards and licenses](docs/THIRD_PARTY_LICENSES.md)

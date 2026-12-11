@@ -36,7 +36,7 @@ extension SonookCLI {
     static func downloadModel(_ raw: [String], engine: SonookEngine, jsonMode: Bool) async throws {
         let args = try MaintenanceArguments(raw, options: ["--source", "--out"])
         guard let model = RecommendedModelCatalog.defaultModels.first(where: { $0.id == args.id || $0.defaultModelID == args.id }) else {
-            throw EngineSDKError.invalidInput("Unknown recommended model: \(args.id). Use llm, vd, tts, asr, or a recommended model ID.")
+            throw EngineSDKError.invalidInput("Unknown recommended model: \(args.id). Use one of \(RecommendedModelCatalog.defaultModels.map(\.id).joined(separator: ", ")), or a recommended model ID.")
         }
         guard let source = ModelDownloadSource(rawValue: args.values["--source"] ?? ModelDownloadSource.modelScope.rawValue) else {
             throw EngineSDKError.invalidInput("Expected --source modelscope or huggingface.")

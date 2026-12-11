@@ -73,23 +73,31 @@ public struct RecommendedModelDescriptor: Codable, Equatable, Identifiable, Send
 
 public enum RecommendedModelCatalog: Sendable {
     public static let defaultModels: [RecommendedModelDescriptor] = [
-        model("llm", "qwen3.5-9b", "Qwen3.5 9B", "Script analysis and dialogue attribution", .llm,
-              "mlx-swift-lm", "4bit", 6144, 5.5, "mlx-community/Qwen3.5-9B-MLX-4bit"),
-        model("vd", "qwen3-vd", "Qwen3 TTS VoiceDesign", "Character voice design and auditions", .tts,
-              "qwen3-tts-voice-design", "bf16", 11264, 4.4, "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16"),
+        model("qwen4", "Qwen4-35B-A3B-oQ4e-mtp", "Qwen4 35B-A3B MTP", "Smart dubbing direction with the local oMLX runtime", .llm,
+              "omlx-qwen4-text", "oQ4e", 36000, 32.8, "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+              requiredFiles: ["config.json", "tiktoken.model", "tokenizer_config.json", "*.safetensors"]),
+        model("breeze", "Breeze-TTS-2-mlx-8bit", "Breeze TTS 2", "Voice references and expressive dialogue", .tts,
+              "breeze-tts-mlx", "8bit", 13000, 4.3, "mlx-community/Breeze-TTS-2-mlx-8bit",
+              license: "BreezeBlue Research and Non-Commercial License",
+              requiredFiles: ["config.json", "model.safetensors", "audio_tokenizer/config.json", "audio_tokenizer/model.safetensors"]),
         model("tts", "voxcpm2-8bit", "VoxCPM2", "Narration and character speech synthesis", .tts,
               "voxcpm2-mlx", "8bit", 10752, 3.3, "mlx-community/VoxCPM2-8bit"),
         model("asr", "qwen3-asr", "Qwen3 ASR", "Speech transcription for quality checks", .asr,
-              "qwen3-asr-mlx", "bf16", 4608, 4.5, "Qwen/Qwen3-ASR-1.7B")
+              "qwen3-asr-mlx", "bf16", 4608, 4.5, "Qwen/Qwen3-ASR-1.7B"),
+        model("llm", "qwen3.5-9b", "Qwen3.5 9B", "Script analysis and dialogue attribution", .llm,
+              "mlx-swift-lm", "4bit", 6144, 5.5, "mlx-community/Qwen3.5-9B-MLX-4bit"),
+        model("vd", "qwen3-vd", "Qwen3 TTS VoiceDesign", "Character voice design and auditions", .tts,
+              "qwen3-tts-voice-design", "bf16", 11264, 4.4, "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16")
     ]
 
     private static func model(_ slot: String, _ modelID: String, _ name: String, _ role: String, _ kind: ModelKind,
                               _ provider: String, _ quantization: String, _ peak: Int, _ disk: Double,
-                              _ repo: String) -> RecommendedModelDescriptor {
+                              _ repo: String, license: String = "Apache-2.0",
+                              requiredFiles: [String] = ["config.json", "*.safetensors"]) -> RecommendedModelDescriptor {
         RecommendedModelDescriptor(id: slot, defaultModelID: modelID, displayName: name, roleSummary: role,
-            kind: kind, providerID: provider, quantization: quantization, license: "Apache-2.0",
+            kind: kind, providerID: provider, quantization: quantization, license: license,
             estimatedPeakMiB: peak, approximateDiskGiB: disk, huggingFaceRepoID: repo, modelScopeRepoID: repo,
-            requiredFileHints: ["config.json", "*.safetensors"])
+            requiredFileHints: requiredFiles)
     }
 }
 
