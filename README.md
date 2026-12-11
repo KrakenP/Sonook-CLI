@@ -6,6 +6,8 @@
 
 Turn a manuscript into a cast of voices from your Mac terminal. **Sonook CLI (`sonook`)** is a local-first, Apple Silicon-native Swift command-line tool and audio engine. It follows each passage from its original text through speaker assignment, synthesis and quality review to a chaptered audiobook. If a line needs another take, you can regenerate that line and keep the rest of the recording.
 
+Prefer a desktop app? Sonook Mac has a bookshelf, per-book workspaces and a guided first launch for downloading local models. [Apple Silicon installer and illustrated setup guide](docs/mac/README.md)
+
 ## What you can make
 
 - **Verbatim audiobooks.** Import TXT, Markdown or EPUB. Lock a voice for each character, check readings with local ASR and export universally playable M4A (default), chapter-marked M4B, or WAV.
