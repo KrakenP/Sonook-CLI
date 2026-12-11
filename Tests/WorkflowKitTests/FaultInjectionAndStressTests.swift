@@ -64,24 +64,24 @@ private func createBook(_ ws: WorkflowWorkspace, chapters count: Int, segmentsPe
 @Suite("Long-form workflow reliability")
 struct FaultInjectionAndStressTests {
     @Test func killedLeaseHolderCannotOverwriteRecoveredWAV() async throws {
-        let ws = try await WorkflowWorkspace()
-        defer { ws.remove() }
-        try await ws.create(ids: ["speech"])
-        let now = Date(timeIntervalSince1970: 1_700_000_000)
-        _ = try await ws.store.refreshReadyNodes(jobID: "job", now: now)
-        setenv("SONOOK_EXIT_TEST_ROOT", ws.root.path, 1)
-        defer { unsetenv("SONOOK_EXIT_TEST_ROOT") }
-        try await #require(processExitsWith: .signal(SIGKILL)) {
-            let rootPath = try #require(ProcessInfo.processInfo.environment["SONOOK_EXIT_TEST_ROOT"])
-            let root = URL(fileURLWithPath: rootPath, isDirectory: true)
+        let exit = try await #require(processExitsWith: .signal(SIGKILL), observing: [\.standardOutputContent]) {
+            let ws = try await WorkflowWorkspace()
+            defer { ws.remove() }
+            try await ws.create(ids: ["speech"])
             let now = Date(timeIntervalSince1970: 1_700_000_000)
-            let worker = try SQLiteWorkspaceStore(rootDirectory: root)
-            let claim = try #require(try await worker.claimNextReadyNode(jobID: "job", workerID: "A", leaseDurationSeconds: 2, now: now))
-            try JSONEncoder().encode(claim.lease).write(to: root.appendingPathComponent("old-lease.json"))
+            _ = try await ws.store.refreshReadyNodes(jobID: "job", now: now)
+            let claim = try #require(try await ws.store.claimNextReadyNode(jobID: "job", workerID: "A", leaseDurationSeconds: 2, now: now))
+            try JSONEncoder().encode(claim.lease).write(to: ws.root.appendingPathComponent("old-lease.json"))
+            try FileHandle.standardOutput.write(contentsOf: Data(ws.root.lastPathComponent.utf8))
             raise(SIGKILL)
         }
-        let old = try JSONDecoder().decode(NodeLease.self, from: Data(contentsOf: ws.root.appendingPathComponent("old-lease.json")))
-        let peer = try SQLiteWorkspaceStore(rootDirectory: ws.root)
+        let workspaceID = try #require(UUID(uuidString: String(decoding: exit.standardOutputContent, as: UTF8.self)))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(workspaceID.uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let old = try JSONDecoder().decode(NodeLease.self, from: Data(contentsOf: root.appendingPathComponent("old-lease.json")))
+        let staleWorker = try SQLiteWorkspaceStore(rootDirectory: root)
+        let peer = try SQLiteWorkspaceStore(rootDirectory: root)
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
         #expect(try await peer.refreshReadyNodes(jobID: "job", now: now.addingTimeInterval(1)) == 0)
         let expiry = now.addingTimeInterval(2)
         #expect(try await peer.refreshReadyNodes(jobID: "job", now: expiry) == 1)
@@ -92,13 +92,13 @@ struct FaultInjectionAndStressTests {
                                                sampleRate: 8000, frameCount: "胜出的检查点".utf8.count, provenance: .init(segmentID: "speech"))
         try await peer.commitNodeResult(lease: next.lease, status: .completed, outputAssetID: asset.assetID, outputPayloadJSON: nil,
                                         lastError: nil, nextRetryAt: nil, now: expiry)
-        let checkpoint = try await ws.snapshot().nodes
+        let checkpoint = try #require(try await peer.jobSnapshot(jobID: "job")).nodes
         await #expect(throws: WorkflowStoreError.leaseRejected(nodeID: "speech", expectedOwner: "A", generation: old.generation)) {
-            try await ws.store.commitNodeResult(lease: old, status: .completed, outputAssetID: nil, outputPayloadJSON: "stale",
+            try await staleWorker.commitNodeResult(lease: old, status: .completed, outputAssetID: nil, outputPayloadJSON: "stale",
                                                 lastError: nil, nextRetryAt: nil, now: expiry)
         }
         #expect(checkpoint.first?.outputAssetID == asset.assetID && checkpoint.first?.status == .completed)
-        #expect(try await ws.snapshot().nodes == checkpoint)
+        #expect(try await peer.jobSnapshot(jobID: "job")?.nodes == checkpoint)
         #expect(try await peer.readVerifiedData(for: asset.assetID) == wav)
     }
 
