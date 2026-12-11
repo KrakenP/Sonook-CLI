@@ -146,6 +146,7 @@ public enum CacheInvalidationPlanner: Sendable {
         providerID: String,
         modelID: String,
         modelRevision: String,
+        routedModel: @Sendable (ScriptSegment) -> ModelRegistryEntry? = { _ in nil },
         store: any ArtifactStoreProtocol
     ) async throws -> CacheInvalidationPlan {
         var entries: [CacheInvalidationEntry] = []
@@ -170,13 +171,14 @@ public enum CacheInvalidationPlanner: Sendable {
                     continue
                 }
 
+                let route = routedModel(seg)
                 let expectedFP = card.synthesisFingerprint(
                     chapterIndex: chapter.chapterNumber,
                     spokenText: seg.spokenText,
                     direction: seg.direction,
-                    providerID: providerID,
-                    modelID: modelID,
-                    modelRevision: modelRevision
+                    providerID: route?.providerID ?? providerID,
+                    modelID: route?.modelID ?? modelID,
+                    modelRevision: route?.revision ?? modelRevision
                 )
 
                 guard seg.status == .verified else {

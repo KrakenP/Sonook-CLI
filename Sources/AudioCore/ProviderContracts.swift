@@ -201,6 +201,13 @@ public protocol TTSProvider: ModelLifecycle {
     func synthesizeAccepted(text: String, parameters: AcceptedParameters) async throws -> SynthesizedAudio
 }
 
+/// Optional package-internal inference capability. Every result corresponds to
+/// the input at the same index and still goes through its own book checkpoint.
+package protocol BatchSpeechProvider: TTSProvider {
+    nonisolated func canBatch(_ first: SpeechRequest, with next: SpeechRequest) -> Bool
+    func synthesizeBatch(_ requests: [SpeechRequest]) async throws -> [SynthesizedAudio]
+}
+
 public protocol ASRProvider: ModelLifecycle {
     var capabilities: ASRCapabilities { get }
     func transcribeAccepted(pcmSamples: [Float], sampleRate: Int,
@@ -240,10 +247,14 @@ extension LLMProvider {
 }
 
 extension TTSProvider {
+    package func prepareSpeech(_ request: SpeechRequest) throws -> (AcceptedParameters, [DegradationRecord]) {
+        guard !request.text.isEmpty else { throw ProviderCapabilityError.invalidInput("Empty speech text") }
+        return try negotiate(request.parameters, supported: capabilities.parameters, policy: request.policy)
+    }
+
     public func synthesize(_ request: SpeechRequest) async throws -> SynthesizedAudio {
         try await requireLoaded()
-        guard !request.text.isEmpty else { throw ProviderCapabilityError.invalidInput("Empty speech text") }
-        let (parameters, records) = try negotiate(request.parameters, supported: capabilities.parameters, policy: request.policy)
+        let (parameters, records) = try prepareSpeech(request)
         var result = try await synthesizeAccepted(text: request.text, parameters: parameters)
         result.metrics.degradations += records
         return result

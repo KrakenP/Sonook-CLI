@@ -41,8 +41,8 @@ def exercise(binary, models, root):
     assert "engine_version" in run("version")
     unknown = invoke("foobar", status=2)
     assert unknown.stderr.startswith("Unknown command: foobar\n") and "sonook <file> [options]" in unknown.stderr
-    assert "overwrite the source" in run("build", alias, "--name", "重合", "--out", source, status=1)["message"]
-    assert "output file" in run("build", source, "--name", "目录", "--out", root, status=1)["message"]
+    assert "overwrite the source" in run("build", alias, "--single-file", "--name", "重合", "--out", source, status=1)["message"]
+    assert "output file" in run("build", source, "--single-file", "--name", "目录", "--out", root, status=1)["message"]
     assert run("project", "list") == []
     options = ["build", alias, "--name", "场间", "--format", "m4b", "--publish", "--out", output,
                "--soundscape", "--seed", "11", "--max-repair-rounds", "0"]
@@ -54,7 +54,7 @@ def exercise(binary, models, root):
     assert "output directory" in run(source, status=1)["message"]
     sidecar.unlink()
     for destination in [sidecar, sidecar / "verify-report.json", sidecar / "characters.voice-cards.md"]:
-        assert "overlap" in run(source, "--out", destination, status=1)["message"]
+        assert "overlap" in run(source, "--single-file", "--out", destination, status=1)["message"]
     assert "immutable workspace assets" in run(source, "--out", workspace / "assets" / "book.wav", status=1)["message"]
     for (kind, provider), path in zip([("llm", "mlx-swift-lm"), ("tts", "qwen3-tts-voice-design"),
                                        ("tts", "voxcpm2-mlx"), ("asr", "qwen3-asr-mlx")], models):
@@ -62,7 +62,7 @@ def exercise(binary, models, root):
         assert not sidecar.exists() and run("project", "list") == []
         run("model", "register", "--id", provider, "--provider", provider, "--kind", kind, "--path", path)
     sidecar.mkdir()
-    for filename in ["pause.m4a", "pause.timeline.json", "characters.voice-cards.md", "verify-report.json"]:
+    for filename in ["001_pause.m4a", "001_pause.timeline.json", "characters.voice-cards.md", "verify-report.json"]:
         collision = sidecar / filename
         os.link(source, collision)
         assert "overwrite the source" in run(source, status=1)["message"]
@@ -75,8 +75,8 @@ def exercise(binary, models, root):
     assert check_progress(quick.stderr, sidecar) == report["character_count"]
     assert report["status"] == "completed" and report["chapter_count"] == 1
     assert Path(report["output_directory"]) == sidecar
-    for field, filename in [(report["export"]["output_path"], "pause.m4a"),
-                            (report["export"]["timeline_path"], "pause.timeline.json"),
+    for field, filename in [(report["export"]["output_path"], "001_pause.m4a"),
+                            (report["export"]["timeline_path"], "001_pause.timeline.json"),
                             (report["characters_path"], "characters.voice-cards.md"),
                             (report["verify_report_path"], "verify-report.json")]:
         assert Path(field) == sidecar / filename and Path(field).stat().st_size > 0
@@ -85,11 +85,11 @@ def exercise(binary, models, root):
 
     plain = invoke(alias, json_mode=False)
     check_progress(plain.stderr, root / "input_sonook")
-    for artifact in ["input.m4a", "characters.voice-cards.md", "verify-report.json"]:
+    for artifact in ["001_input.m4a", "characters.voice-cards.md", "verify-report.json"]:
         path = root / "input_sonook" / artifact
         assert path.is_file() and str(path) in plain.stdout
     assert "总用时" in plain.stdout and "[1/5]" not in plain.stdout
-    custom = run(source, "--name", "试听", "--chapters", "1", "--format", "wav", "--out", root / "sample.wav",
+    custom = run(source, "--single-file", "--name", "试听", "--chapters", "1", "--format", "wav", "--out", root / "sample.wav",
                  "--soundscape", "--publish", "--max-repair-rounds", "0")
     assert Path(custom["output_directory"]) == root / "试听_sonook"
     assert Path(custom["export"]["output_path"]) == root / "sample.wav"
@@ -127,7 +127,7 @@ def exercise(binary, models, root):
     for cmd in commands:
         assert cmd[cmd.index("--project") + 1] == project and cmd[cmd.index("--workspace") + 1] == str(workspace)
 
-    stopped = invoke(source, "--name", "待审核", "--publish", status=3, json_mode=False)
+    stopped = invoke(source, "--strict-review", "--name", "待审核", "--publish", status=3, json_mode=False)
     stopped_dir = root / "待审核_sonook"
     verify = stopped_dir / "verify-report.json"
     blocked_report = json.loads(verify.read_text())
@@ -135,7 +135,7 @@ def exercise(binary, models, root):
     assert all(segment in stopped.stderr for segment in blocked_report["blocking_segment_ids"])
     assert str(verify) in stopped.stderr and "sonook review list" in stopped.stderr
     assert (stopped_dir / "characters.voice-cards.md").is_file()
-    assert not (stopped_dir / "待审核.m4a").exists() and not (stopped_dir / "releases").exists()
+    assert not list(stopped_dir.glob("*.m4a")) and not (stopped_dir / "releases").exists()
 
 
 if __name__ == "__main__":

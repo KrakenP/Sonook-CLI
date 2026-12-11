@@ -39,6 +39,12 @@ public struct M4BVerificationReport: Codable, Equatable, Sendable {
 /// Native Apple AVFoundation audiobook exporter supporting WAV, M4A, and M4B with QuickTime `chap`
 /// `tx3g` UTF-8 chapter markers (zero external tools such as ffmpeg required).
 public enum BookExporter: Sendable {
+    public static func inspectExistingDurationSeconds(at url: URL) async -> Double? {
+        guard let duration = try? await AVURLAsset(url: url).load(.duration) else { return nil }
+        let seconds = duration.seconds
+        return seconds.isFinite && seconds > 0 ? seconds : nil
+    }
+
     public static func export(
         samples: [Float],
         sampleRate: Int,
@@ -573,6 +579,18 @@ extension BookExporter {
 
 /// Reads back embedded chapter markers from an `.m4b` file via `AVURLAsset` to verify Apple Books compatibility.
 public enum M4BChapterReader: Sendable {
+    package static func matchesDefaultMetadata(at url: URL, title: String) async -> Bool {
+        guard let items = try? await AVURLAsset(url: url).load(.commonMetadata) else { return false }
+        func value(for key: AVMetadataKey) async -> String? {
+            guard let item = items.first(where: { $0.commonKey == key }) else { return nil }
+            return try? await item.load(.stringValue)
+        }
+        let bookTitle = await value(for: .commonKeyTitle)
+        let author = await value(for: .commonKeyAuthor)
+        let artist = await value(for: .commonKeyArtist)
+        return bookTitle == title && author == nil && artist == "旁白"
+    }
+
     public static func inspect(url: URL) async throws -> M4BVerificationReport {
         let asset = AVURLAsset(url: url)
         let duration = try await asset.load(.duration)

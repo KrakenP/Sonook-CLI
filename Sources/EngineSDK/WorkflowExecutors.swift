@@ -399,7 +399,7 @@ public actor RealMLXChapterNodeExecutor: NodeExecutorProtocol {
 
         let mainEntry = try await requireModel(id: cfg.mainTTSModelID, kind: .tts)
         var verifiedAnchorPath: String?
-        if mainEntry.providerID == MLXVoxCPM2Provider.providerIdentifier {
+        if SpeechRequestBuilder.requiresVoiceReference(mainEntry.providerID) {
             // Formal locked-voice path strictly validates the timbre anchor SHA-256 before synthesis (no silent fallback!).
             let (_, anchorURL) = try await ModelResourceManager.resolveVerifiedTimbreAnchorURL(for: card, artifactStore: store)
             verifiedAnchorPath = anchorURL.path
@@ -506,7 +506,7 @@ public actor RealMLXChapterNodeExecutor: NodeExecutorProtocol {
             "segment_id": seg.segmentID,
             "wav_asset_id": wavAssetID,
             "cer": cer.cer,
-            "rms_dbfs": integrity.rmsDBFS
+            "rms_dbfs": integrity.rmsDBFS.isFinite ? integrity.rmsDBFS : -120.0
         ]
         let reportData = try JSONSerialization.data(withJSONObject: reportPayload, options: [.sortedKeys])
         let reportAsset = try await store.commitBytes(
@@ -545,7 +545,10 @@ public actor RealMLXChapterNodeExecutor: NodeExecutorProtocol {
         case .retryableFailure(let reasons):
             scriptDoc.segments[segIdx].status = .failed
             try await store.saveScript(scriptDoc, projectID: job.projectID)
-            throw NodeExecutionError.retryable("Audio integrity failure: \(reasons.map(\.rawValue).joined(separator: ","))")
+            let message = "Audio integrity failure: \(reasons.map(\.rawValue).joined(separator: ","))"
+            stderrLog("[DAG][\(node.nodeID)] \(seg.segmentID) \(message) -> requires re-synthesis before rendering")
+            return .needsReview(outputAssetID: reportAsset.assetID, outputPayloadJSON: String(decoding: reportData, as: UTF8.self),
+                                reasons: reasons, message: message)
         }
     }
 
@@ -556,6 +559,10 @@ public actor RealMLXChapterNodeExecutor: NodeExecutorProtocol {
         }
         guard let scriptDoc = try await store.loadScript(projectID: job.projectID, chapterID: cfg.chapterID) else {
             throw NodeExecutionError.permanent("Script missing before chapter render")
+        }
+        let failedIDs = scriptDoc.segments.filter { $0.status == .failed }.map(\.segmentID)
+        guard failedIDs.isEmpty else {
+            throw NodeExecutionError.permanent("Cannot render chapter \(cfg.chapterID) with failed segments: \(failedIDs.joined(separator: ", "))")
         }
 
         var segmentsPCM: [(segment: ScriptSegment, samples: [Float])] = []

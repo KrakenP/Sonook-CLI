@@ -70,7 +70,27 @@ public actor MLXVoxCPM2Provider: TTSProvider {
         MemoryProbe.clearMLXCache()
     }
 
+    package nonisolated func canBatch(_ first: SpeechRequest, with next: SpeechRequest) -> Bool {
+        guard first.parameters["seed"].flatMap(UInt64.init) != nil else { return false }
+        return first.parameters.filter { $0.key != "max_tokens" } == next.parameters.filter { $0.key != "max_tokens" }
+    }
+
+    package func synthesizeBatch(_ requests: [SpeechRequest]) throws -> [SynthesizedAudio] {
+        guard let first = requests.first, requests.dropFirst().allSatisfy({ canBatch(first, with: $0) }) else {
+            throw ProviderCapabilityError.invalidInput("VoxCPM2 batch requires matching seed and conditioning")
+        }
+        let prepared = try requests.map { try prepareSpeech($0) }
+        var results = try render(zip(requests, prepared).map { ($0.0.text, $0.1.0) })
+        for index in results.indices { results[index].metrics.degradations += prepared[index].1 }
+        return results
+    }
+
     public func synthesizeAccepted(text: String, parameters: AcceptedParameters) async throws -> SynthesizedAudio {
+        try render([(text, parameters)])[0]
+    }
+
+    private func render(_ inputs: [(String, AcceptedParameters)]) throws -> [SynthesizedAudio] {
+        let parameters = inputs[0].1
         guard let model else {
             throw ProviderCapabilityError.modelNotLoaded
         }
@@ -79,7 +99,6 @@ public actor MLXVoxCPM2Provider: TTSProvider {
         if let seed = parameters["seed"].flatMap(UInt64.init) {
             MLXRandom.seed(seed)
         }
-        let maxTokens = parameters["max_tokens"].flatMap(Int.init) ?? max(220, text.count * 6)
         let temperature = parameters["temperature"].flatMap(Float.init) ?? 1.0
         let cfgValue = parameters["cfg_value"].flatMap(Float.init)
 
@@ -95,66 +114,37 @@ public actor MLXVoxCPM2Provider: TTSProvider {
             }
         }
 
-        let trimmedRefText = parameters["ref_text"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasRefText = (trimmedRefText != nil && !trimmedRefText!.isEmpty)
-        let trimmedControl = parameters["control_instruction"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasControl = (trimmedControl != nil && !trimmedControl!.isEmpty)
-
-        // VoxCPM2 mode selection per OpenBMB specification:
-        // 1. Ultimate Cloning (`ref_continuation`): refAudio + refText, NO parenthesized control prefix.
-        // 2. Controllable Cloning (`reference`): refAudio + `(control_instruction)Target text` (refText omitted so
-        //    the parenthesized control tag sits at sequence start rather than mid-continuation).
-        // 3. Voice Design / Zero-shot: no refAudio, optional `(voice_design_prompt)Target text`.
-        let effectiveText: String
-        let effectiveRefText: String?
-        if encodedRef != nil {
-            if hasControl, let ctrl = trimmedControl {
-                effectiveText = "(\(ctrl))\(text)"
-                effectiveRefText = nil
-            } else if hasRefText {
-                effectiveText = text
-                effectiveRefText = trimmedRefText
-            } else {
-                effectiveText = text
-                effectiveRefText = nil
-            }
-        } else if let design = parameters["voice_design_prompt"]?.trimmingCharacters(in: .whitespacesAndNewlines), !design.isEmpty {
-            effectiveText = "(\(design))\(text)"
-            effectiveRefText = nil
-        } else {
-            effectiveText = text
-            effectiveRefText = nil
+        // Ultimate cloning appends the reference transcript. Controlled cloning
+        // places the instruction before the target text with no transcript prefix.
+        let instruction = encodedRef == nil ? parameters["voice_design_prompt"] : parameters["control_instruction"]
+        let prefix = instruction?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let transcript = encodedRef != nil && prefix.isEmpty ? parameters["ref_text"] : nil
+        let lines = inputs.map { text, settings in
+            SonookVoxCPM2Model.Line(text: prefix.isEmpty ? text : "(\(prefix))\(text)",
+                maxTokens: settings["max_tokens"].flatMap(Int.init) ?? max(220, text.count * 6))
         }
-
-        let t0 = Date()
-        let audio = try model.generate(
-            text: effectiveText,
-            encodedReference: encodedRef,
-            refText: effectiveRefText,
-            maxTokens: maxTokens,
-            temperature: temperature,
-            cfgValue: cfgValue
-        )
-        let elapsedMs = Date().timeIntervalSince(t0) * 1000.0
-        let samples = audio.asArray(Float.self)
-        let sr = model.sampleRate
-        let durationSec = Double(samples.count) / Double(sr)
+        let start = Date()
+        let audio = try model.generate(lines: lines, encodedReference: encodedRef,
+                                       refText: transcript, temperature: temperature, cfgValue: cfgValue)
+        let elapsedMs = Date().timeIntervalSince(start) * 1000
+        let buffers = audio.map { $0.asArray(Float.self) }
         if Memory.cacheMemory > ModelResourceManager.cacheClearThreshold {
             MemoryProbe.clearMLXCache()
         }
         let mem = MemoryProbe.currentProcessMemory()
-        let loadMs = lastLoadDurationMs
+        let load = lastLoadDurationMs
         lastLoadDurationMs = nil
-
-        let metrics = InferenceMetrics(
-            providerID: providerID,
-            modelID: modelID,
-            modelRevision: modelRevision,
-            loadDurationMs: loadMs,
-            inferenceDurationMs: elapsedMs,
-            audioDurationSeconds: durationSec,
-            peakResidentBytes: max(mem.physFootprint, mem.resident)
-        )
-        return try SynthesizedAudio(pcmSamples: samples, sampleRate: sr, metrics: metrics)
+        let totalFrames = buffers.reduce(0) { $0 + $1.count }
+        return try buffers.enumerated().map { index, samples in
+            // Attribute a group's measured wall time once across the produced frames.
+            let elapsed = buffers.count == 1 ? elapsedMs : elapsedMs * Double(samples.count) / Double(max(1, totalFrames))
+            let metrics = InferenceMetrics(providerID: providerID, modelID: modelID, modelRevision: modelRevision,
+                loadDurationMs: index == 0 ? load : nil, inferenceDurationMs: elapsed,
+                audioDurationSeconds: Double(samples.count) / Double(model.sampleRate),
+                peakResidentBytes: max(mem.physFootprint, mem.resident))
+            return try SynthesizedAudio(pcmSamples: samples, sampleRate: model.sampleRate, metrics: metrics)
+        }
     }
 }
+
+extension MLXVoxCPM2Provider: BatchSpeechProvider {}

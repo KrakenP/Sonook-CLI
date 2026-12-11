@@ -48,6 +48,10 @@ public enum SpeechRequestBuilder: Sendable {
     /// unit-variance Gaussian noise (`temperature = 1.0`). Timbre/cadence lock comes from Ultimate Cloning
     /// (`ref_audio_path` + `ref_text` continuation) and classifier-free guidance (`cfg_value`), while
     /// scaling `temperature` too low (< 0.7) collapses CFM trajectories into silence or non-stopping loops.
+    public static func requiresVoiceReference(_ providerID: String) -> Bool {
+        providerID == "breeze-tts-mlx" || providerID == "voxcpm2-mlx"
+    }
+
     public static let voxcpm2NarratorTemperature = "1.0"
     public static let voxcpm2DialogueTemperature = "1.0"
     public static let voxcpm2NarratorCFGValue = "2.2"
@@ -85,11 +89,15 @@ public enum SpeechRequestBuilder: Sendable {
 
     public static func buildAuditionRequest(
         for card: CharacterVoiceCard,
+        providerID: String? = nil,
         seed: UInt64 = 42
     ) -> (request: SpeechRequest, auditionText: String, designPrompt: String) {
         let isNarrator = (card.characterID == "char_narrator")
         let auditionText = isNarrator ? narratorAuditionText : characterAuditionText
         let designPrompt = normalizedDesignPrompt(for: card)
+        if providerID == "breeze-tts-mlx" {
+            return (SpeechRequest(text: auditionText, parameters: ["voice_design_prompt": designPrompt, "seed": String(seed)]), auditionText, designPrompt)
+        }
         let req = SpeechRequest(
             text: auditionText,
             parameters: [
@@ -138,6 +146,17 @@ public enum SpeechRequestBuilder: Sendable {
                 params["control_instruction"] = stageBaseline.isEmpty ? narratorCalmControlInstruction : stageBaseline
             }
             params["max_tokens"] = String(max(220, segment.spokenText.count * 6))
+        } else if providerID == "breeze-tts-mlx" {
+            guard let path = verifiedAnchorPath, let transcript = card.timbreAnchor?.auditionText,
+                  !transcript.isEmpty else {
+                throw SpeechKitError.missingTimbreAnchor(characterID: card.characterID, canonicalName: card.canonicalName)
+            }
+            params["ref_audio_path"] = path
+            params["ref_text"] = transcript
+            if !isNarrator {
+                let direction = card.effectiveControlInstruction(forChapter: chapterNumber, direction: segment.direction)
+                if !direction.isEmpty { params["control_instruction"] = direction }
+            }
         } else if providerID.contains("voice-design") {
             let basePrompt = normalizedDesignPrompt(for: card)
             let control = isNarrator ? "" : card.effectiveControlInstruction(forChapter: chapterNumber, direction: segment.direction)

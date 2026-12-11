@@ -31,14 +31,15 @@ extension SonookCLI {
             throw EngineSDKError.invalidInput("--single-file and --merge-volume cannot be combined")
         }
         let exportMode: BuildExportMode
-        if singleFile {
+        let workspaceFile = !useSidecar && opts.values["--out"].flatMap {
+            ExportFormat(rawValue: URL(fileURLWithPath: $0).pathExtension.lowercased())
+        } != nil
+        if singleFile || (workspaceFile && !mergeVolume) {
             exportMode = .singleFile
         } else if mergeVolume {
             exportMode = .mergeVolume
-        } else if useSidecar {
-            exportMode = .perChapter
         } else {
-            exportMode = .singleFile
+            exportMode = .perChapter
         }
         let strictReview = opts.flags.contains("--strict-review") || (!useSidecar && !opts.flags.contains("--merge-volume"))
         let seed = try opts.seed
@@ -112,7 +113,8 @@ extension SonookCLI {
                 }
                 if let pack = report.publication { print("Published \(pack.outputPath)") }
             }
-        } else {
+        }
+        if !jsonMode && report.status != .completed {
             if useSidecar {
                 let reason = report.status == .needsReview ? "有声书存在阻断项待处理" : "构建已停止"
                 stderrWrite("\(reason)（\(report.status.rawValue)）  \(report.projectID) / \(report.jobID)\n")

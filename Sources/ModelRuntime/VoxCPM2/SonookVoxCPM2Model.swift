@@ -269,113 +269,112 @@ final class SonookVoxCPM2Model: Module, @unchecked Sendable {
                 MLX.concatenated(masks, axis: 1))
     }
 
+    struct Line {
+        let text: String
+        let maxTokens: Int
+    }
+
     func generate(
-        text: String,
-        encodedReference: SonookVoxCPM2EncodedReference?,
-        refText: String?,
-        maxTokens: Int?,
-        temperature: Float,
-        cfgValue: Float? = nil,
-        inferenceTimesteps: Int? = nil
-    ) throws -> MLXArray {
-        let resolvedMaxTokens = maxTokens ?? config.maxLength
-        let minTokens = 2
-        let resolvedTimesteps = inferenceTimesteps ?? config.inferenceTimesteps
-        let resolvedCFG = cfgValue ?? config.cfgScale
-        let trimmed = refText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let continuation = encodedReference != nil && !trimmed.isEmpty
-        let textIDs = try tokenize(continuation ? trimmed + text : text)
-        let prefill = prefillEmbeddings(textIDs: textIDs, reference: encodedReference, continuation: continuation)
-        let dtype = prefill.audioMask.dtype
-        let prompt = continuation ? encodedReference?.promptFeat : nil
-        let contextLen = min(3, prompt?.dim(0) ?? 0)
-        var prefixFeatCond = contextLen > 0
-            ? prompt![-1][.newAxis].asType(dtype)
-            : MLXArray.zeros([1, patchSize, audioVAE.latentDim], dtype: dtype)
-
-        let lmCache = baseLM.layers.map { _ in SVoxKVCache() }
-        let resCache = residualLM.layers.map { _ in SVoxKVCache() }
-        var encOutputs = baseLM(inputsEmbeds: prefill.combined, cache: lmCache)
-        encOutputs = fsqLayer(encOutputs) * prefill.audioMask + encOutputs * (1 - prefill.audioMask)
-        var lmHidden = encOutputs[0..., -1, 0...]
-        var stopFlag = MLX.argMax(stopHead(silu(stopProj(lmHidden))), axis: -1)
-        let residualInput = fusionConcatProj(MLX.concatenated([encOutputs, prefill.audio], axis: -1))
-        let residualOutputs = residualLM(inputsEmbeds: residualInput, cache: resCache)
-        var residualHidden = residualOutputs[0..., -1, 0...]
-        asyncEval(lmHidden, residualHidden, stopFlag)
-
-        var predFeatSeq: [MLXArray] = []
-        predFeatSeq.reserveCapacity(resolvedMaxTokens + contextLen)
-        if contextLen > 0, let encodedReference {
-            let promptLen = encodedReference.promptFeat.dim(0)
-            let startIdx = promptLen - contextLen
-            for idx in startIdx ..< promptLen {
-                let patch = encodedReference.promptFeat[idx].asType(dtype)
-                    .expandedDimensions(axes: [0, 1]) // (1, 1, P, D)
-                predFeatSeq.append(patch)
-            }
+        lines: [Line], encodedReference: SonookVoxCPM2EncodedReference?, refText: String?,
+        temperature: Float, cfgValue: Float?
+    ) throws -> [MLXArray] {
+        guard let maximum = lines.map(\.maxTokens).max(), lines.allSatisfy({ $0.maxTokens > 0 }) else {
+            throw AudioGenerationError.invalidInput("VoxCPM2 requires a positive patch limit")
         }
-
-        var generatedPatchCount = 0
-        for i in 0 ..< resolvedMaxTokens {
+        let transcript = refText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let continuation = encodedReference != nil && !transcript.isEmpty
+        var prefills: [(base: [SVoxKVCache], residual: [SVoxKVCache], head: MLXArray, tail: MLXArray, featureType: DType)] = []
+        for line in lines {
             try Task.checkCancellation()
+            let text = continuation ? transcript + line.text : line.text
+            let frames = prefillEmbeddings(textIDs: try tokenize(text), reference: encodedReference, continuation: continuation)
+            let baseCache = baseLM.layers.map { _ in SVoxKVCache() }
+            let residualCache = residualLM.layers.map { _ in SVoxKVCache() }
+            var encoded = baseLM(inputsEmbeds: frames.combined, cache: baseCache)
+            encoded = fsqLayer(encoded) * frames.audioMask + encoded * (1 - frames.audioMask)
+            let residualInput = fusionConcatProj(concatenated([encoded, frames.audio], axis: -1))
+            let residual = residualLM(inputsEmbeds: residualInput, cache: residualCache)
+            prefills.append((baseCache, residualCache, encoded[0..., -1, 0...], residual[0..., -1, 0...], frames.audioMask.dtype))
+        }
 
-            let ditH1 = lmToDitProj(lmHidden)
-            let ditH2 = resToDitProj(residualHidden)
-            let ditH = MLX.concatenated([ditH1, ditH2], axis: -1)
-            let condIn = prefixFeatCond.transposed(0, 2, 1) // (B, D, P)
+        let baseCache = baseLM.layers.indices.map { layer in SVoxKVCache.combining(prefills.map { $0.base[layer] }) }
+        let residualCache = residualLM.layers.indices.map { layer in SVoxKVCache.combining(prefills.map { $0.residual[layer] }) }
+        let padding = prefills.map { baseCache[0].offset - $0.base[0].offset }
+        func attentionPadding(_ rows: [Int]) -> (offsets: [Int]?, bounds: MLXArray?) {
+            let offsets = rows.map { padding[$0] }
+            guard offsets.contains(where: { $0 > 0 }) else { return (nil, nil) }
+            return (offsets, MLXArray(offsets.map(Int32.init)).reshaped(rows.count, 1, 1, 1))
+        }
+        var active = Array(lines.indices)
+        var attention = attentionPadding(active)
+        var hidden = concatenated(prefills.map(\.head), axis: 0)
+        var residualHidden = concatenated(prefills.map(\.tail), axis: 0)
+        var stop = argMax(stopHead(silu(stopProj(hidden))), axis: -1)
+        let dtype = prefills[0].featureType
+        // Prefill owns unpadded per-line KV tensors until the packed tensors have been materialized.
+        prefills.removeAll()
+        asyncEval(hidden, residualHidden, stop)
 
-            var predFeat = featDecoder.sample(
-                mu: ditH,
-                nTimesteps: resolvedTimesteps,
-                patchSize: patchSize,
-                cond: condIn,
-                temperature: temperature,
-                cfgValue: resolvedCFG
-            )
-            predFeat = predFeat.transposed(0, 2, 1) // (B, P, D)
-
-            predFeatSeq.append(predFeat[0..., .newAxis, 0..., 0...])
-            generatedPatchCount += 1
-
-            if i > minTokens && stopFlag.item(Int.self) == 1 {
-                break
+        let prompt = continuation ? encodedReference?.promptFeat : nil
+        let contextCount = min(3, prompt?.dim(0) ?? 0)
+        let initial = contextCount > 0 ? prompt![-1][.newAxis].asType(dtype)
+            : MLXArray.zeros([1, patchSize, audioVAE.latentDim], dtype: dtype)
+        var condition = broadcast(initial, to: [lines.count, patchSize, audioVAE.latentDim])
+        var finished = Array(repeating: false, count: lines.count)
+        var sequences = Array(repeating: [MLXArray](), count: lines.count)
+        for step in 0..<maximum {
+            try Task.checkCancellation()
+            let mu = concatenated([lmToDitProj(hidden), resToDitProj(residualHidden)], axis: -1)
+            // These requests share an explicit seed. Match the noise stream each
+            // would draw in its own scalar synthesis.
+            let noise = active.count > 1 ? broadcast(MLXRandom.normal([1, featDim, patchSize]),
+                to: [active.count, featDim, patchSize]) : nil
+            let prediction = featDecoder.sample(mu: mu, nTimesteps: config.inferenceTimesteps,
+                patchSize: patchSize, cond: condition.transposed(0, 2, 1), temperature: temperature,
+                cfgValue: cfgValue ?? config.cfgScale, initialNoise: noise).transposed(0, 2, 1)
+            let flags = step > 2 ? stop.asArray(Int32.self) : []
+            for (row, line) in active.enumerated() where !finished[line] {
+                sequences[line].append(prediction[row..<(row + 1), .newAxis, 0..., 0...])
+                finished[line] = step + 1 >= lines[line].maxTokens || (step > 2 && flags[row] == 1)
             }
-            let currEmbed = featEncoder(predFeat[0..., .newAxis, 0..., 0...].asType(dtype))
-            let currEmbedProj = encToLmProj(currEmbed)
-            let newLmOut = baseLM(inputsEmbeds: currEmbedProj, cache: lmCache)
-            lmHidden = fsqLayer(newLmOut[0..., -1, 0...])
-            stopFlag = MLX.argMax(stopHead(silu(stopProj(lmHidden))), axis: -1)
-
-            let currResInput = fusionConcatProj(
-                MLX.concatenated([lmHidden[0..., .newAxis, 0...], currEmbedProj], axis: -1)
-            )
-            let newResOut = residualLM(inputsEmbeds: currResInput, cache: resCache)
-            residualHidden = newResOut[0..., -1, 0...]
-
-            prefixFeatCond = predFeat
-            asyncEval(lmHidden, residualHidden, predFeat, stopFlag)
-        }
-
-        guard generatedPatchCount > 0 else {
-            throw AudioGenerationError.invalidInput("Model generated no audio patches")
-        }
-
-        let allFeats = MLX.concatenated(predFeatSeq, axis: 1) // (B, Total, P, D)
-        let batch = allFeats.dim(0)
-        let allFeatsFlat = allFeats.reshaped(batch, -1, featDim)
-
-        eval(allFeatsFlat)
-        try Task.checkCancellation()
-        var audio = audioVAE.decode(allFeatsFlat).flattened()
-        if contextLen > 0 {
-            let trimSamples = patchSize * audioVAE.decodeChunkSize * contextLen
-            if audio.dim(0) > trimSamples {
-                audio = audio[trimSamples...]
+            let remaining = active.indices.filter { !finished[active[$0]] }
+            if remaining.isEmpty { break }
+            // Repack when at least half the rows have stopped. Each continuing
+            // line keeps its own KV history, original RoPE positions and noise stream.
+            var current = prediction
+            if remaining.count <= active.count / 2 {
+                let indices = MLXArray(remaining.map(Int32.init))
+                for cache in baseCache + residualCache { cache.retainBatchRows(indices) }
+                current = prediction.take(indices, axis: 0)
+                active = remaining.map { active[$0] }
+                attention = attentionPadding(active)
             }
+
+            let mask = attention.bounds.map { MLXArray(0..<(baseCache[0].offset + 1)).reshaped(1, 1, 1, -1) .>= $0 }
+            let embedding = encToLmProj(featEncoder(current[0..., .newAxis, 0..., 0...].asType(dtype)))
+            let base = baseLM(inputsEmbeds: embedding, mask: mask, cache: baseCache, leftPadding: attention.offsets)
+            hidden = fsqLayer(base[0..., -1, 0...])
+            stop = argMax(stopHead(silu(stopProj(hidden))), axis: -1)
+            let residualInput = fusionConcatProj(concatenated([hidden[0..., .newAxis, 0...], embedding], axis: -1))
+            let residual = residualLM(inputsEmbeds: residualInput, mask: mask, cache: residualCache, leftPadding: attention.offsets)
+            residualHidden = residual[0..., -1, 0...]
+            condition = current
+            asyncEval(hidden, residualHidden, prediction, stop)
         }
-        eval(audio)
-        return audio
+
+        return try sequences.map { patches in
+            try Task.checkCancellation()
+            var features = concatenated(patches, axis: 1)
+            if let prompt, contextCount > 0 {
+                let tail = prompt[(prompt.dim(0) - contextCount)...][.newAxis].asType(dtype)
+                features = concatenated([tail, features], axis: 1)
+            }
+            var audio = audioVAE.decode(features.reshaped(1, -1, featDim)).flattened()
+            let trim = patchSize * audioVAE.decodeChunkSize * contextCount
+            if trim > 0 && audio.dim(0) > trim { audio = audio[trim...] }
+            eval(audio)
+            return audio
+        }
     }
 
     // MARK: - Weight Sanitization & Loading

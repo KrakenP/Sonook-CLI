@@ -4,10 +4,12 @@ public struct SegmentDirection: Codable, Equatable, Sendable {
     public var emotion: String?
     public var rate: Double?
     public var pauseAfterMs: Int?
+    public var dubbingEngine: DubbingEngine?
     public var styleInstruction: String?
 
     public init(emotion: String? = nil, rate: Double? = nil, pauseAfterMs: Int? = nil,
-                styleInstruction: String? = nil) {
+                styleInstruction: String? = nil, dubbingEngine: DubbingEngine? = nil) {
+        self.dubbingEngine = dubbingEngine
         self.emotion = emotion
         self.rate = rate
         self.pauseAfterMs = pauseAfterMs
@@ -15,7 +17,7 @@ public struct SegmentDirection: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case emotion, rate, pauseAfterMs = "pause_after_ms", styleInstruction = "style_instruction"
+        case dubbingEngine = "dubbing_engine", emotion, rate, pauseAfterMs = "pause_after_ms", styleInstruction = "style_instruction"
     }
 }
 

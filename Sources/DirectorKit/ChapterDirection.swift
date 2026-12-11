@@ -124,7 +124,8 @@ public enum ScriptDirector: Sendable {
                                  sourceText: unit.sourceText, spokenText: unit.spokenText,
                                  speakerID: card.characterID, voiceProfileRevision: voiceRevision,
                                  direction: .init(emotion: attr.emotion, rate: stage?.speakingRate ?? 1.0,
-                                                  pauseAfterMs: attr.pauseAfterMs, styleInstruction: attr.styleInstruction),
+                                                  pauseAfterMs: attr.pauseAfterMs, styleInstruction: attr.styleInstruction,
+                                                  dubbingEngine: attr.dubbingEngine),
                                  scriptRevision: scriptRevision, status: attr.needsReviewReason == nil ? .pending : .needsReview,
                                  attributionConfidence: attr.confidence,
                                  attributionEvidence: attr.evidence + (attr.needsReviewReason.map { [$0] } ?? []))

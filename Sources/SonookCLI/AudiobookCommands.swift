@@ -343,22 +343,39 @@ extension SonookCLI {
     }
 
     static func runExport(args: [String], jsonMode: Bool) async throws {
+        let outURL = option("--out", in: args).map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+        let singleFile = args.contains("--single-file")
+        let mergeVolume = args.contains("--merge-volume")
+        guard !(singleFile && mergeVolume) else {
+            throw EngineSDKError.invalidInput("--single-file and --merge-volume cannot be combined")
+        }
+        let hasAudioExtension = outURL.flatMap { ExportFormat(rawValue: $0.pathExtension.lowercased()) } != nil
+        let hasFileDestination = hasAudioExtension && !args.contains("--per-chapter") && !mergeVolume
+        let mode: BuildExportMode
+        if singleFile || hasFileDestination {
+            mode = .singleFile
+        } else if mergeVolume {
+            mode = .mergeVolume
+        } else {
+            mode = .perChapter
+        }
         guard let projectID = option("--project", in: args),
               let format = ExportFormat(rawValue: (option("--format", in: args) ?? "m4a").lowercased()) else {
-            stderrWrite("Usage: sonook export --project <id> [--format m4a|m4b|wav] [--out <file>] [--chapters 1-2] [--ambient-file <wav/m4a> | --soundscape] [--sound-library <dir>] [--sfx-helper <path>] [--sfx-license <tag>]\n")
+            stderrWrite("Usage: sonook export --project <id> [--per-chapter (default) | --merge-volume | --single-file] [--format m4a|m4b|wav] [--out <dir|audio-file>] [--chapters 1-2] [--allow-soft-review] [--ambient-file <wav/m4a> | --soundscape] [--sound-library <dir>] [--sfx-helper <path>] [--sfx-license <tag>]\n")
             exit(2)
         }
-        for key in ["--sound-library", "--sfx-helper", "--sfx-license"] where args.contains(key) {
+        for key in ["--out", "--sound-library", "--sfx-helper", "--sfx-license"] where args.contains(key) {
             guard let value = option(key, in: args), !value.isEmpty, !value.hasPrefix("--") else {
                 throw EngineSDKError.invalidInput("Missing value for \(key)")
             }
         }
-        let explicitOutURL = option("--out", in: args).map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
         let engine = try SonookEngine(workspaceRoot: resolveWorkspaceURL(from: args))
-        let report = try await engine.exportBook(
+        let reports = try await engine.exportBookTargets(
             projectID: projectID,
             format: format,
-            destinationURL: explicitOutURL,
+            exportMode: mode,
+            outputDirectory: hasFileDestination ? nil : outURL,
+            explicitSingleFileURL: hasFileDestination ? outURL : nil,
             chapterSpec: option("--chapters", in: args),
             title: option("--title", in: args),
             author: option("--author", in: args),
@@ -370,16 +387,19 @@ extension SonookCLI {
             soundscapeEnabled: args.contains("--soundscape"),
             soundLibraryDirectory: option("--sound-library", in: args).map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) },
             sfxHelperExecutable: option("--sfx-helper", in: args).map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) },
-            sfxLicenseTag: option("--sfx-license", in: args)
-        ) { msg in
-            stderrWrite("\(msg)\n")
-        }
+            sfxLicenseTag: option("--sfx-license", in: args),
+            allowSoftReview: args.contains("--allow-soft-review"),
+            progress: { stderrWrite("\($0)\n") }
+        )
 
         if jsonMode {
-            try printJSON(report)
-        } else {
-            print(String(format: "Exported %@ (%@): %.2fs @ %d Hz, %d chapter(s), %d segment(s), ambient=%@",
-                         report.outputPath, report.format.rawValue.uppercased(), report.durationSeconds,
+            if reports.count == 1 { try printJSON(reports[0]) } else { try printJSON(reports) }
+            return
+        }
+        for report in reports {
+            let action = report.reusedExisting == true ? "Skipped unchanged" : "Exported"
+            print(String(format: "%@ %@ (%@): %.2fs @ %d Hz, %d chapter(s), %d segment(s), ambient=%@",
+                         action, report.outputPath, report.format.rawValue.uppercased(), report.durationSeconds,
                          report.sampleRate, report.chapterCount, report.segmentCount, String(report.ambientMixed)))
             print("  Timeline: \(report.timelinePath)")
             print("  Render Fingerprint: \(report.renderFingerprint)")

@@ -112,7 +112,26 @@ def exercise(binary, root):
     audit = command("soundscape", "library", "scan", library, "--write-manifest")
     assert audit["license_audit"][0]["classification"] == "cc0" and (library / "manifest.json").exists()
     selection = ["--chapters", f"{first_episode}-{first_episode + 1}"]
-    export = run("export", "--format", "m4b", *selection, "--soundscape", "--sound-library", library)
+    separate = run("export", "--format", "wav", *selection)
+    assert [r["chapter_count"] for r in separate] == [1, 1]
+    assert all("reused_existing" not in r for r in separate)
+    assert all(r["reused_existing"] for r in run("export", "--format", "wav", *selection))
+    plain = subprocess.run([binary, "export", "--format", "wav", *selection, "--project", project, "--workspace", workspace],
+                           check=True, capture_output=True, text=True)
+    for item, chapter in zip(separate, ["first", "second"]):
+        assert f"Skipped unchanged {item['output_path']} (WAV):" in plain.stdout
+        assert f"[Export] Reusing unchanged WAV at {item['output_path']}" in plain.stderr
+        assert Path(item["output_path"]).is_file()
+        assert {e["chapter_id"] for e in json.loads(Path(item["timeline_path"]).read_text())["entries"]} == {chapter}
+    legacy_path = root / "selection.wav"
+    assert run("export", "--format", "wav", *selection, "--out", legacy_path)["output_path"] == str(legacy_path)
+    for flag in ["--per-chapter", "--merge-volume"]:
+        directory = root / (flag[2:] + ".wav")
+        items = run("export", "--format", "wav", *selection, flag, "--out", directory)
+        items = items if flag == "--per-chapter" else [items]
+        assert all(Path(r["output_path"]).parent == directory for r in items)
+    assert "cannot be combined" in run("export", "--single-file", "--merge-volume", status=1)["message"]
+    export = run("export", "--single-file", "--format", "m4b", *selection, "--soundscape", "--sound-library", library)
     output = Path(export["output_path"])
     assert output.parent.name == "audiobooks" and output.name.endswith("_soundscape.m4b")
     assert export["ambient_mixed"] and [ch["title"] for ch in export["verified_m4b"]["chapters"]] == ["first", "second"]
@@ -120,6 +139,15 @@ def exercise(binary, root):
     assert json.loads(Path(export["timeline_path"]).read_text())["render_fingerprint"] == export["render_fingerprint"]
     assert {p["chapter_id"] for p in run("soundscape", "list")} == {"first", "second"}
     assert hashlib.sha256(dry.read_bytes()).hexdigest() == digest
+
+    db.execute("UPDATE scripts SET document=json_set(document, '$.segments[0].status', 'needs_review') "
+               "WHERE project_id=? AND chapter_id='first'", (project,))
+    db.commit()
+    assert "Export blocked" in run("export", "--format", "wav", *chapters, status=1)["message"]
+    assert run("export", "--format", "wav", *chapters, "--allow-soft-review")["reused_existing"]
+    db.execute("UPDATE scripts SET document=json_set(document, '$.segments[0].status', 'verified') "
+               "WHERE project_id=? AND chapter_id='first'", (project,))
+    db.commit()
 
     # The helper receives a local request. A later CLI process can resolve its asset without the helper.
     helper = root / "helper"

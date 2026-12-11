@@ -194,6 +194,56 @@ final class VoxCPM2OptimizationTests: XCTestCase {
         }
     }
 
+    func testBookBatchKeepsSelectedVoiceDirectionAndSeed() {
+        let provider = MLXVoxCPM2Provider(modelDirectory: FileManager.default.temporaryDirectory)
+        let settings = ["seed": "42", "ref_audio_path": "selected.wav", "ref_text": "原样音",
+                        "control_instruction": "轻声", "cfg_value": "2.0", "temperature": "1.0"]
+        let first = SpeechRequest(text: "第一句", parameters: settings)
+        var second = SpeechRequest(text: "另一句更长的台词", parameters: settings)
+        second.parameters["max_tokens"] = "300"
+        XCTAssertTrue(provider.canBatch(first, with: second))
+        for (key, value) in [("ref_audio_path", "other.wav"), ("ref_text", "其他样音"),
+                             ("control_instruction", "急促"), ("seed", "43"), ("cfg_value", "2.2"), ("temperature", "0.8")] {
+            var different = second
+            different.parameters[key] = value
+            XCTAssertFalse(provider.canBatch(first, with: different), key)
+        }
+        let unseeded = SpeechRequest(text: "旁白")
+        XCTAssertFalse(provider.canBatch(unseeded, with: unseeded))
+    }
+
+    func testPackedDecodeKeepsEachLinesRotaryPositionAndMasksLeftPadding() {
+        MLXRandom.seed(23)
+        let cfg = config()
+        let model = SVoxMiniCPMModel(cfg)
+        let lengths = [3, 7]
+        let prefixes = lengths.map { MLXRandom.normal([1, $0, cfg.hiddenSize]) }
+        let rows = prefixes.map { prefix -> [SVoxKVCache] in
+            let cache = model.layers.map { _ in SVoxKVCache() }
+            eval(model(inputsEmbeds: prefix, cache: cache))
+            return cache
+        }
+        let batch = model.layers.indices.map { i in SVoxKVCache.combining(rows.map { $0[i] }) }
+        let padding = [4, 0]
+        for _ in 0..<3 {
+            let step = MLXRandom.normal([2, 1, cfg.hiddenSize])
+            let expected = concatenated(rows.enumerated().map { row, cache in
+                model(inputsEmbeds: step[row..<(row + 1)], cache: cache)
+            }, axis: 0)
+            let columns = MLXArray(0..<(batch[0].offset + 1)).reshaped(1, 1, 1, -1)
+            let mask = columns .>= MLXArray(padding.map(Int32.init)).reshaped(2, 1, 1, 1)
+            let output = model(inputsEmbeds: step, mask: mask, cache: batch, leftPadding: padding)
+            assertClose(output, expected, tolerance: 1e-4)
+        }
+        let kept = MLXArray([Int32(0)])
+        for layer in batch { layer.retainBatchRows(kept) }
+        let step = MLXRandom.normal([1, 1, cfg.hiddenSize])
+        let expected = model(inputsEmbeds: step, cache: rows[0])
+        let columns = MLXArray(0..<(batch[0].offset + 1)).reshaped(1, 1, 1, -1)
+        let output = model(inputsEmbeds: step, mask: columns .>= padding[0], cache: batch, leftPadding: [padding[0]])
+        assertClose(output, expected, tolerance: 1e-4)
+    }
+
     private func referenceEuler(_ x: MLXArray, estimator: SVoxCPMLocDiT, span: [Float],
                                 mu: MLXArray, cond: MLXArray, cfg: Float, zeroStar: Bool,
                                 meanMode: Bool) -> MLXArray {

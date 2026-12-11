@@ -49,6 +49,8 @@ Register a compatible local MLX weight directory for each stage. The publishers 
 | Qwen3-TTS-12Hz-1.7B-VoiceDesign | Generate short reference voices locally from character descriptions. | [Apache-2.0 · Qwen model card](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign) |
 | VoxCPM2 | Synthesize 48 kHz speech with a consistent reference voice. The benchmark used 8-bit weights. | [Apache-2.0 · OpenBMB model card](https://huggingface.co/openbmb/VoxCPM2) |
 | Qwen3-ASR-1.7B | Local transcription and read-back quality checks. | [Apache-2.0 · Qwen model card](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) |
+| Qwen4-35B-A3B-oQ4e-mtp | Mac guided book analysis using a separately installed oMLX runtime. | The local conversion's model card declares Apache-2.0. |
+| Breeze TTS 2 MLX 8bit | Mac guided manuscript auditions and chapter narration. | BreezeBlue Research and Non-Commercial License, supplied with the weights. |
 
 Historical comparisons include additional checkpoints and research-only models. Their individual terms apply if obtained separately. Sonook grants rights to its own code. Text, adaptations, speaker likeness, reference recordings and the resulting production each require appropriate rights. [P0 comparison](../Benchmarks/p0-baseline.md)
 

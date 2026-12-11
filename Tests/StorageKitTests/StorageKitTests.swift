@@ -288,3 +288,17 @@ struct StorageKitTests {
         #expect(order == ["z", "c", "a", "b", "e", "d"])
     }
 }
+
+@Test func chapterAuditsIncludeUnscopedLegacyReportsAndKeepOtherChaptersOut() async throws {
+    let ws = try await Workspace()
+    defer { ws.remove() }
+    var expected = [String]()
+    for (kind, chapter) in [(AssetKind.qualityReport, "one"), (.qualityReport, nil), (.qualityReport, "two"), (.segmentWAV, "one")] {
+        let record = try await ws.store.commitBytes(Data("test".utf8), projectID: projectID, kind: kind,
+            fileExtension: "bin", sampleRate: nil, frameCount: nil, provenance: .init(chapterID: chapter))
+        if kind == .qualityReport && chapter != "two" { expected.append(record.assetID) }
+    }
+    let reader: any ArtifactStoreProtocol = ws.store
+    let reports = try await reader.qualityReportAssets(projectID: projectID, chapterID: "one")
+    #expect(reports.map(\.assetID) == expected.sorted())
+}

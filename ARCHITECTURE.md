@@ -163,6 +163,8 @@ public protocol ASRProvider: Sendable {
 
 模型注册记录来源、模型标识、固定版本/权重哈希、量化类型、运行时、许可、预估资源与实测数据。每次生成记录实际 Provider、模型版本、配置及 Prompt 版本；模型下载应支持校验及用户选择，不默认下载大权重。
 
+Mac 分章制作在导入时绑定本书的分析和配音模型。Qwen4 使用本机 oMLX 子进程，Breeze TTS 2 使用原生 MLX Audio。四个配音档位共享 Breeze 参考音。智能档由本地 Qwen4 同时返回语气与逐句选模，试听、正文和返修沿用同一路由。详见 [ADR-0008](docs/adr/0008-guided-book-production.md)。
+
 ### 6.2 Apple Silicon 资源管理
 
 - ResourceManager 统一管理模型租约、模型加载/卸载和推理并发，考虑系统及其他进程占用；不能仅凭模型文件大小估算峰值内存。

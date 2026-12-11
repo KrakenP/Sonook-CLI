@@ -77,6 +77,8 @@ sonook model register --id qwen3-asr --kind asr --provider qwen3-asr-mlx --path 
 sonook model list
 ```
 
+Mac 版支持在设置中添加本地模型。智能档由本机 Qwen4（oMLX）逐句导演，Breeze TTS 2 负责角色参考音和特殊情绪对白，VoxCPM2 负责旁白和普通对白。可先听角色朗读书中原句，再确认录制；一章完成即可播放。Breeze 权重采用 BreezeBlue 研究与非商业许可。[分章制作与实测](docs/adr/0008-guided-book-production.md)
+
 直接把任意 TXT、Markdown 或 EPUB 文件传给 `sonook`，它会在原文同级创建 `<书名>_sonook/` 文件夹（可用 `--out <目录>` 覆盖），自动识别「卷 + 章」层级结构并按五阶段实时显示进度，默认逐章导出通用可播的 M4A（检测到分卷时自动按 `01_第一卷_xxx/001_第一章_xxx.m4a` 分目录归档，无分卷时直接平铺逐章存放），同时生成时间轴、角色声卡和 `verify-report.json`。重复执行同一命令会自动续跑已有工程，复用已完成的分析与合成缓存。
 
 ```sh
@@ -92,7 +94,7 @@ sonook "$book" --single-file --format m4b
 sonook build "$book" --name "Ferry Bells" --chapters 1 --format m4b --publish
 ```
 
-完成后会打印输出目录和成品路径。轻微 ASR 差异会记录到 `verify-report.json` 供事后抽检而不会卡死整本导出（如需严格拦截可加 `--strict-review`）；真正的静音、截断或严重漏字仍会拦截并给出修复命令。
+完成后会打印输出目录和成品路径。同音字等轻微 ASR 差异会记入 `verify-report.json` 供抽检，加上 `--strict-review` 可要求逐项审核。按章导出时，构建结束后会写出所有已就绪章节，并列出仍受阻的片段和处理命令。合并音频和发布 AudioPack 都需要所选章节全部通过相应审核。
 
 ### 分步制作
 
@@ -116,6 +118,10 @@ sonook verify --project "$project" --chapters 1 --save-report
 sonook export --project "$project" --chapters 1 --format m4a
 sonook project path "$project"
 ```
+
+`sonook export` 默认给每个选中章节各写一份音频和时间轴，有分卷时放进对应卷目录。用 `--merge-volume` 按卷合并，用 `--single-file` 合并为一个文件。`--out` 传入音频文件名时默认合并，显式指定 `--per-chapter` 或 `--merge-volume` 时则将该路径作为目录。加上 `--allow-soft-review` 可以放行轻微质检差异，严重缺陷仍会阻止导出。
+
+重复导出时，使用默认作者和旁白的干声章节通过校验后会复用原文件，保留修改时间。CLI 对复用的文件显示 `Skipped unchanged`，JSON 报告中会包含 `reused_existing: true`。
 
 ### 到哪里找成品
 

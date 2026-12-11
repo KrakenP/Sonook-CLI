@@ -77,6 +77,8 @@ sonook model register --id qwen3-asr --kind asr --provider qwen3-asr-mlx --path 
 sonook model list
 ```
 
+The Mac app can import local models in Settings. Smart dubbing uses local Qwen4 (oMLX) to direct each line, Breeze TTS 2 for voice references and expressive dialogue, and VoxCPM2 for narration and ordinary speech. Audition the cast on lines from the manuscript before recording. Finished chapters are playable while later chapters are in production. Breeze weights carry the BreezeBlue Research and Non-Commercial License. [Guided production and benchmark](docs/adr/0008-guided-book-production.md)
+
 Pass any TXT, Markdown or EPUB file directly to `sonook`. It creates a `<title>_sonook/` folder right next to your text file (override with `--out <dir>`), automatically detects volume + chapter hierarchies, runs the local models with live five-stage progress, and exports per-chapter M4A files (grouped into ordered volume folders when volumes exist, or flat chapter files otherwise) alongside timelines, character voice cards and `verify-report.json`. Re-running the same command resumes the existing project and reuses cached analysis and audio.
 
 ```sh
@@ -92,7 +94,7 @@ sonook "$book" --single-file --format m4b
 sonook build "$book" --name "Ferry Bells" --chapters 1 --format m4b --publish
 ```
 
-On completion, `sonook` prints the output folder and exported file paths. Minor ASR discrepancies are recorded in `verify-report.json` for spot-checking without halting a full-book export (add `--strict-review` to block on any unapproved item), while genuine audio or severe text defects still block export with recovery commands.
+On completion, `sonook` prints the output folder and exported file paths. Minor ASR discrepancies, including Mandarin homophones, are recorded in `verify-report.json` for spot-checking. Add `--strict-review` to require approval for every flagged segment. In per-chapter mode, a finished build exports every ready chapter and lists any remaining blockers with recovery commands. Merged output and AudioPack publication wait for the full selection to pass review.
 
 ### Work one stage at a time
 
@@ -116,6 +118,10 @@ If review lists a blocked line, run `sonook segment regenerate <segment-id> --pr
 sonook export --project "$project" --chapters 1 --format m4a
 sonook project path "$project"
 ```
+
+`sonook export` writes one audio file and timeline per selected chapter, grouped by volume when available. Use `--merge-volume` or `--single-file` for merged output. An audio filename in `--out` selects single-file output unless you specify `--per-chapter` or `--merge-volume`. Add `--allow-soft-review` to include minor review findings while continuing to block hard defects.
+
+On repeat exports, unchanged dry chapters with default author and narrator settings keep their audio files and modification times. The CLI prints `Skipped unchanged` for each reused file and includes `reused_existing: true` in its JSON report.
 
 ### Find your work
 

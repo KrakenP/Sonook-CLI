@@ -315,10 +315,19 @@ public protocol ArtifactStoreProtocol: Sendable {
 
     func asset(id: String) async throws -> AssetRecord?
     func listAssets(projectID: String, kind: AssetKind?) async throws -> [AssetRecord]
+    func qualityReportAssets(projectID: String, chapterID: String) async throws -> [AssetRecord]
     func resolveFileURL(for assetID: String) async throws -> URL
     func readVerifiedData(for assetID: String) async throws -> Data
     func verifyAssetIntegrity(assetID: String) async throws -> Bool
     func runStartupReconciliation() async throws -> OrphanGCReport
+}
+
+extension ArtifactStoreProtocol {
+    public func qualityReportAssets(projectID: String, chapterID: String) async throws -> [AssetRecord] {
+        try await listAssets(projectID: projectID, kind: .qualityReport).filter {
+            $0.provenance.chapterID == nil || $0.provenance.chapterID == chapterID
+        }
+    }
 }
 
 public protocol JobStoreProtocol: Sendable {

@@ -58,6 +58,7 @@ let package = Package(
             name: "ModelRuntime",
             dependencies: [
                 "AudioCore",
+                "AudioRenderKit",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLXRandom", package: "mlx-swift"),
@@ -69,7 +70,8 @@ let package = Package(
                 .product(name: "MLXAudioCore", package: "mlx-audio-swift"),
                 .product(name: "MLXAudioTTS", package: "mlx-audio-swift"),
                 .product(name: "MLXAudioSTT", package: "mlx-audio-swift")
-            ]
+            ],
+            resources: [.copy("Resources/qwen4_text.py")]
         ),
         .target(
             name: "EngineSDK",
@@ -113,7 +115,7 @@ let package = Package(
         ),
         .testTarget(name: "StorageKitTests", dependencies: ["AudioCore", "StorageKit"]),
         .testTarget(name: "ModelRuntimeTests", dependencies: ["AudioCore", "ModelRuntime"]),
-        .testTarget(name: "EngineSDKTests", dependencies: ["EngineSDK", "AudioCore", "AudioRenderKit", "StorageKit"]),
+        .testTarget(name: "EngineSDKTests", dependencies: ["EngineSDK", "AudioCore", "AudioRenderKit", "StorageKit", "ModelRuntime", "WorkflowKit"]),
         .testTarget(name: "WorkflowKitTests", dependencies: ["AudioCore", "StorageKit", "WorkflowKit"]),
         .testTarget(name: "ContentKitTests", dependencies: ["AudioCore", "ContentKit"]),
         .testTarget(name: "NarrativeKitTests", dependencies: ["AudioCore", "NarrativeKit", "DirectorKit"]),

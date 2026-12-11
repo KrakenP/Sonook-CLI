@@ -106,6 +106,7 @@ class SVoxCPMLongRoPE: Module {
 enum SVoxRotation {
     case fast(offset: Int, frequencies: MLXArray, scale: Float)
     case table(cosine: MLXArray, sine: MLXArray)
+    case rows([SVoxRotation])
 
     // Read the packed Q/K view directly. Disabling contraction preserves the checkpoint's
     // two FP32 products before the BF16 rounding used to condition the next patch.
@@ -136,6 +137,10 @@ enum SVoxRotation {
 
     func apply(_ x: MLXArray) -> MLXArray {
         switch self {
+        case .rows(let rotations):
+            return concatenated(rotations.enumerated().map { row, rotation in
+                rotation.apply(x[row..<(row + 1), 0..., 0..., 0...])
+            }, axis: 0)
         case .table(let cosine, let sine):
             if Device.defaultDevice().deviceType == .gpu {
                 let depth = x.dim(-1) / 2
@@ -211,6 +216,27 @@ final class SVoxKVCache {
     private var keys: MLXArray?
     private var values: MLXArray?
     private(set) var offset = 0
+
+    /// Right-align already-prefilled caches. Later attention masks exclude the
+    /// leading padding, and RoPE retains each utterance's own position.
+    static func combining(_ rows: [SVoxKVCache]) -> SVoxKVCache {
+        if rows.count == 1 { return rows[0] }
+        let length = rows.map(\.offset).max()!
+        func packed(_ field: KeyPath<SVoxKVCache, MLXArray?>) -> MLXArray {
+            concatenated(rows.map { row in
+                let used = row[keyPath: field]![0..., 0..., ..<row.offset, 0...]
+                return MLX.padded(used, widths: [0, 0, IntOrPair((length - row.offset, 0)), 0])
+            }, axis: 0)
+        }
+        let result = SVoxKVCache()
+        _ = result.update(keys: packed(\.keys), values: packed(\.values))
+        return result
+    }
+
+    func retainBatchRows(_ rows: MLXArray) {
+        keys = keys?.take(rows, axis: 0)
+        values = values?.take(rows, axis: 0)
+    }
 
     func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
         let previous = offset
@@ -398,7 +424,8 @@ class SVoxMiniCPMModel: Module {
         inputIds: MLXArray? = nil,
         mask: MLXArray? = nil,
         cache: [SVoxKVCache]? = nil,
-        isCausal: Bool = true
+        isCausal: Bool = true,
+        leftPadding: [Int]? = nil
     ) -> MLXArray {
         var h: MLXArray
         if let inputsEmbeds {
@@ -412,9 +439,15 @@ class SVoxMiniCPMModel: Module {
         let length = h.dim(1)
         let offset = cache?.first?.offset ?? 0
         // Small phase differences round into different BF16 keys and can move the stop prediction.
-        let rotary = h.dtype == .bfloat16
-            ? rope?.preciseRotation(offset: offset, length: length)
-            : rope?.rotation(offset: offset, length: length)
+        let rotary = rope.map { rope -> SVoxRotation in
+            func rotation(at position: Int) -> SVoxRotation {
+                h.dtype == .bfloat16
+                    ? rope.preciseRotation(offset: position, length: length)
+                    : rope.rotation(offset: position, length: length)
+            }
+            if let leftPadding { return .rows(leftPadding.map { rotation(at: offset - $0) }) }
+            return rotation(at: offset)
+        }
         let maskMode: MLXFast.ScaledDotProductAttentionMaskMode =
             mask.map { .array($0) } ?? (isCausal && length > 1 ? .causal : .none)
         return forward(h, rotary: rotary, mask: maskMode, cache: cache)

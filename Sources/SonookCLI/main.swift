@@ -197,11 +197,15 @@ struct SonookCLI {
           sonook cache plan --project <id> [--chapters <spec>] [--main-tts <id>] [--workspace <dir>] [--json]
           sonook memory list --project <id> [--up-to <chapter-num>] [--workspace <dir>] [--json]
           sonook verify --project <id> [--chapters <spec>] [--m4b <file>] [--save-report] [--workspace <dir>] [--json]
-          sonook export --project <id> [--format m4a|m4b|wav] [--out <file>] [--chapters <spec>]
+          sonook export --project <id> [--format m4a|m4b|wav] [--out <dir|audio-file>] [--chapters <spec>]
+                        [--per-chapter | --merge-volume | --single-file] [--allow-soft-review]
                         [--title <t>] [--author <a>] [--narrator <n>]
                         [--ambient-file <wav/m4a>] [--ambient-gain-db <-24>] [--ambient-duck-db <-8>]
                         [--soundscape] [--sound-library <dir>] [--sfx-helper <path>] [--sfx-license <tag>]
                         [--chapter-gap-ms <1200>] [--workspace <dir>] [--json]
+
+          Export writes one file per chapter by default. An audio filename in --out selects single-file output
+          unless --per-chapter or --merge-volume is explicit.
 
           sonook publish --project <id> [--chapters <spec>] [--out <dir.audiopack>] [--title <t>] [--author <a>] [--narrator <n>]
                          [--soundscape] [--sound-library <dir>] [--sfx-helper <path>] [--sfx-license <tag>] [--workspace <dir>] [--json]

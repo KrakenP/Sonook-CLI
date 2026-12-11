@@ -33,6 +33,7 @@ public struct AttributedUnit: Codable, Equatable, Sendable {
     public let index: Int
     public let speakerID: String
     public let emotion: String
+    public let dubbingEngine: DubbingEngine?
     public let styleInstruction: String
     public let pauseAfterMs: Int
     public let confidence: Double
@@ -44,6 +45,7 @@ public struct AttributedUnit: Codable, Equatable, Sendable {
         speakerID: String,
         emotion: String,
         styleInstruction: String,
+        dubbingEngine: DubbingEngine? = nil,
         pauseAfterMs: Int,
         confidence: Double,
         evidence: [String],
@@ -53,6 +55,7 @@ public struct AttributedUnit: Codable, Equatable, Sendable {
         self.speakerID = speakerID
         self.emotion = emotion
         self.styleInstruction = styleInstruction
+        self.dubbingEngine = dubbingEngine
         self.pauseAfterMs = pauseAfterMs
         self.confidence = confidence
         self.evidence = evidence

@@ -59,7 +59,7 @@ public struct RuntimeResourceSnapshot: Codable, Equatable, Sendable {
 /// Manages single-worker Apple Silicon GPU model leases, hardware-adaptive memory budgets,
 /// interactive priority at safe segment boundaries, and bounded MLX allocator reuse.
 public actor ModelResourceManager {
-    private enum LoadedInstance {
+    enum LoadedInstance: Sendable {
         case llm(any LLMProvider)
         case tts(any TTSProvider)
         case asr(any ASRProvider)
@@ -89,6 +89,7 @@ public actor ModelResourceManager {
 
     public let hardwareMemoryBytes: UInt64
     public let budgetBytes: UInt64
+    private let providerFactory: @Sendable (ModelRegistryEntry, URL) throws -> LoadedInstance
 
     private var loaded: [String: LoadedRecord] = [:]
     static let cacheClearThreshold = 512 * 1024 * 1024
@@ -106,6 +107,12 @@ public actor ModelResourceManager {
     /// Uses 65% of physical unified memory by default (adaptive across 16GB / 24GB / 32GB / 64GB+ Macs),
     /// never hardcoding 64GB assumptions.
     public init(budgetFraction: Double = 0.65, overrideBudgetBytes: UInt64? = nil) {
+        self.init(budgetFraction: budgetFraction, overrideBudgetBytes: overrideBudgetBytes, providerFactory: Self.buildProvider)
+    }
+
+    init(budgetFraction: Double = 0.65, overrideBudgetBytes: UInt64? = nil,
+         providerFactory: @escaping @Sendable (ModelRegistryEntry, URL) throws -> LoadedInstance) {
+        self.providerFactory = providerFactory
         let phys = ProcessInfo.processInfo.physicalMemory
         self.hardwareMemoryBytes = phys
         if let overrideBudgetBytes {
@@ -308,7 +315,7 @@ public actor ModelResourceManager {
     }
 
     private func ensureLoaded(entry: ModelRegistryEntry) async throws -> LoadedInstance {
-        if var existing = loaded[entry.modelID] {
+        if var existing = loaded[entry.modelID], await existing.instance.lifecycle.isLoaded {
             existing.lastUsedAt = Date()
             loaded[entry.modelID] = existing
             return existing.instance
@@ -346,7 +353,7 @@ public actor ModelResourceManager {
             throw ModelRuntimeError.modelDirectoryMissing(entry.localPath)
         }
 
-        let instance = try buildProvider(for: entry, directory: url)
+        let instance = try providerFactory(entry, url)
         MemoryProbe.resetMLXPeak()
         try await instance.lifecycle.load()
         loaded[entry.modelID] = LoadedRecord(entry: entry, instance: instance, lastUsedAt: Date(), activeLeases: 0)
@@ -354,10 +361,14 @@ public actor ModelResourceManager {
         return instance
     }
 
-    private func buildProvider(for entry: ModelRegistryEntry, directory: URL) throws -> LoadedInstance {
+    private static func buildProvider(for entry: ModelRegistryEntry, directory: URL) throws -> LoadedInstance {
         switch (entry.kind, entry.providerID) {
         case (.llm, "mlx-swift-lm"), (.llm, "qwen-mlx"):
             return .llm(MLXLocalLLMProvider(modelDirectory: directory, modelID: entry.modelID, modelRevision: entry.revision))
+        case (.llm, Qwen4TextProvider.identifier):
+            return .llm(Qwen4TextProvider(entry: entry, directory: directory))
+        case (.tts, MLXBreezeProvider.identifier):
+            return .tts(MLXBreezeProvider(entry: entry, directory: directory))
         case (.tts, MLXQwen3TTSProvider.providerIdentifier):
             return .tts(MLXQwen3TTSProvider(modelDirectory: directory, mode: .customVoice, modelID: entry.modelID, modelRevision: entry.revision))
         case (.tts, MLXQwen3TTSProvider.voiceDesignProviderIdentifier):

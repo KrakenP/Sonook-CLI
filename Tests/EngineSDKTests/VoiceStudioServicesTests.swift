@@ -111,6 +111,40 @@ private struct StudioBook {
 @Suite struct VoiceStudioServicesTests {
     private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
 
+    @Test func guidedPlaybackReplacesOldWrongTakeAndNeverSubstitutesAnAnchor() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let book = try await StudioBook(root: root)
+        let preview = try await book.preview(for: "mei")
+        _ = try await book.engine.updateCharacterVoiceCard(projectID: book.id, characterID: "mei",
+            expectedCatalogRevision: 1, adoptPreview: preview)
+        var project = try #require(try await book.engine.store.project(id: book.id))
+        project.options.guidedProduction = GuidedProduction(format: .m4a)
+        try await book.engine.store.saveProject(project)
+        let old = try await book.engine.store.commitBytes(Data("old sample".utf8), projectID: book.id, kind: .voiceAudition,
+            fileExtension: "wav", sampleRate: 24_000, frameCount: 10,
+            provenance: .init(chapterID: book.chapters[0].chapterID, segmentID: "char_narrator-1", characterID: "mei",
+                              modelID: "main", inputFingerprint: preview.fileSHA256))
+        let oldURL = try await book.engine.store.resolveFileURL(for: old.assetID)
+        let url = try #require(try await book.engine.auditionAudioURL(forCharacterID: "mei", inProjectID: book.id))
+        #expect(url != oldURL)
+        #expect(await book.speech.requests.last?.text == "早上好。")
+        let count = await book.speech.requests.count
+        #expect(try await book.engine.auditionAudioURL(forCharacterID: "mei", inProjectID: book.id) == url)
+        #expect(await book.speech.requests.count == count)
+        for var script in try await book.engine.store.listScripts(projectID: book.id) {
+            for i in script.segments.indices where script.segments[i].speakerID == "mei" {
+                script.segments[i].spokenText = "沙……沙……"
+            }
+            try await book.engine.store.saveScript(script, projectID: book.id)
+        }
+        #expect(try await book.engine.auditionAudioURL(forCharacterID: "mei", inProjectID: book.id) == nil)
+        await #expect(throws: EngineSDKError.self) {
+            _ = try await book.engine.previewCharacterVoice(projectID: book.id, characterID: "mei", voiceDesignPrompt: "轻柔")
+        }
+        #expect(await book.speech.requests.count == count)
+        #expect(try await book.engine.store.verifyAssetIntegrity(assetID: old.assetID))
+    }
+
     @Test func previewUsesRequestedDirectionAndKeepsCatalogIntact() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let book = try await StudioBook(root: root)
@@ -254,7 +288,7 @@ private struct StudioBook {
                                                           expectedCatalogRevision: 1, adoptPreview: preview)
         let events = OSAllocatedUnfairLock(initialState: [BuildProgressEvent]())
         let report = try await book.engine.rebuildSegmentsAndReexport(projectID: book.id,
-            segmentIDs: ["mei-2", "mei-1", "mei-2"], seed: 16, onEvent: { event in events.withLock { $0.append(event) } })
+            segmentIDs: ["mei-2", "mei-1", "mei-2"], exportMode: .singleFile, seed: 16, onEvent: { event in events.withLock { $0.append(event) } })
         #expect(report.requestedSegmentIDs == ["mei-2", "mei-1"] && report.swappedSegmentIDs == ["mei-1"])
         #expect(report.needsReviewSegmentIDs == ["mei-2"] && report.preservedSegmentIDs == ["mei-2"])
         #expect(report.blockingSegmentIDs.isEmpty && report.exportReady)
@@ -264,8 +298,8 @@ private struct StudioBook {
         #expect(timeline.entries.map(\.segmentID) == before.map(\.segmentID))
         #expect(try PCMCodec.readMonoSamples(from: audioURL).samples.count > oldFrameCount)
         let received = events.withLock { $0 }
-        #expect(received.map(\.stage) == [.synthesizing, .synthesizing, .exporting])
-        #expect(received.compactMap(\.completed) == [0, 1] && received.compactMap(\.total) == [2, 2])
+        #expect(received.map(\.stage) == [.synthesizing, .synthesizing, .exporting, .exporting, .exporting])
+        #expect(received.compactMap(\.completed) == [0, 1, 0, 0, 1] && received.compactMap(\.total) == [2, 2, 1, 1, 1])
         #expect(received.compactMap(\.subphase) == ["rebuild", "rebuild"])
         let requests = await book.speech.requests.dropFirst()
         #expect(requests.map(\.text) == ["坐下吧。", "早上好。"])
@@ -275,6 +309,49 @@ private struct StudioBook {
         #expect(after.first?.audioArtifactID != before.first?.audioArtifactID)
         for assetID in before.compactMap(\.audioArtifactID) {
             #expect(try await book.engine.store.verifyAssetIntegrity(assetID: assetID))
+        }
+    }
+
+    @Test func rebuildOnlyReexportsChaptersWithSwappedSegments() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let book = try await StudioBook(root: root)
+        let originals = try await book.engine.exportBookTargets(projectID: book.id, format: .wav)
+        try #require(originals.count == 2)
+        let untouched = [originals[1].outputPath, originals[1].timelinePath]
+        let timestamp = Date(timeIntervalSince1970: 100)
+        for path in untouched {
+            try FileManager.default.setAttributes([.modificationDate: timestamp], ofItemAtPath: path)
+        }
+        let report = try await book.engine.rebuildSegmentsAndReexport(
+            projectID: book.id, segmentIDs: ["mei-2", "mei-1"], format: .wav
+        )
+        #expect(report.swappedSegmentIDs == ["mei-1"] && report.preservedSegmentIDs == ["mei-2"])
+        #expect(report.exportPath == originals[0].outputPath && report.timelinePath == originals[0].timelinePath)
+        let timeline = try JSONDecoder().decode(RenderedBookTimeline.self,
+            from: Data(contentsOf: URL(fileURLWithPath: originals[0].timelinePath)))
+        #expect(timeline.renderFingerprint != originals[0].renderFingerprint)
+        #expect(Set(timeline.entries.map(\.chapterID)) == [book.chapters[0].chapterID])
+        for path in untouched {
+            #expect(try FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date == timestamp)
+        }
+
+        let retained = try await book.engine.rebuildSegmentsAndReexport(projectID: book.id, segmentIDs: ["mei-2"], format: .wav)
+        #expect(retained.swappedSegmentIDs.isEmpty && retained.exportPath == originals[1].outputPath)
+    }
+
+    @Test func rebuildUsesSoftReviewGateForAllChapterFallback() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let book = try await StudioBook(root: root)
+        var script = try #require(try await book.scripts().first)
+        script.segments[0].status = .needsReview
+        try await book.engine.store.saveScript(script, projectID: book.id)
+        let strict = try await book.engine.rebuildSegmentsAndReexport(projectID: book.id, segmentIDs: [])
+        #expect(!strict.exportReady && strict.blockingSegmentIDs == ["mei-1"] && strict.exportPath == nil)
+        let soft = try await book.engine.rebuildSegmentsAndReexport(projectID: book.id, segmentIDs: [], allowSoftReview: true)
+        #expect(soft.exportReady && soft.blockingSegmentIDs.isEmpty)
+        for chapter in book.chapters {
+            let reader = try await book.engine.loadReaderChapter(projectID: book.id, chapterID: chapter.chapterID)
+            #expect(reader.audioFilePath != nil && reader.timelinePath != nil)
         }
     }
 
@@ -337,6 +414,8 @@ private struct StudioBook {
         #expect(report.chapterCount == 1 && report.characterCount == 2 && report.blockingSegmentIDs.isEmpty)
         let export = try #require(report.export)
         let timeline = try JSONDecoder().decode(RenderedBookTimeline.self, from: Data(contentsOf: URL(fileURLWithPath: export.timelinePath)))
+        #expect(URL(fileURLWithPath: export.outputPath).lastPathComponent == "001_第一章.wav")
+        #expect(report.exports?.map(\.outputPath) == [export.outputPath])
         #expect(timeline.entries.map(\.segmentID) == ["mei-1", "char_narrator-1"])
         #expect(try PCMCodec.readMonoSamples(from: URL(fileURLWithPath: export.outputPath)).0.count > 0)
         let received = events.withLock { $0 }

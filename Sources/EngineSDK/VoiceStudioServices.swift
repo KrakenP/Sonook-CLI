@@ -39,12 +39,21 @@ extension SonookEngine {
         guard var card = catalog.cards.first(where: { $0.characterID == characterID }) else {
             throw EngineSDKError.invalidInput("Character '\(characterID)' not found")
         }
+        let manuscriptLine: ManuscriptAudition?
+        if project.options.guidedProduction != nil {
+            guard let line = try await manuscriptAuditions(projectID: projectID)[characterID] else {
+                throw EngineSDKError.invalidInput("当前已解析章节中，暂时没有这位角色可试听的台词。")
+            }
+            manuscriptLine = line
+        } else {
+            manuscriptLine = nil
+        }
         card.voiceDesignPrompt = voiceDesignPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !card.voiceDesignPrompt.isEmpty else { throw EngineSDKError.invalidInput("Voice design prompt is empty") }
         let entry = try await resolveModelEntry(explicitID: auditionTTSModelID ?? project.options.preferredAuditionTTSModelID,
                                                 kind: .tts, preferProviderContaining: "voice-design")
         progress("正在生成角色试听")
-        let defaults = SpeechRequestBuilder.buildAuditionRequest(for: card, seed: seed)
+        let defaults = SpeechRequestBuilder.buildAuditionRequest(for: card, providerID: entry.providerID, seed: seed)
         let customText = auditionText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let text = customText.isEmpty ? defaults.auditionText : customText
         var parameters = defaults.request.parameters
@@ -60,10 +69,17 @@ extension SonookEngine {
             provenance: .init(characterID: card.characterID, providerID: entry.providerID, modelID: entry.modelID,
                               modelRevision: entry.revision))
         let url = try await store.resolveFileURL(for: asset.assetID)
-        return VoiceAuditionPreview(projectID: projectID, characterID: card.characterID, previewAssetID: asset.assetID,
+        var preview = VoiceAuditionPreview(projectID: projectID, characterID: card.characterID, previewAssetID: asset.assetID,
             previewFilePath: url.path, fileSHA256: asset.fileSHA256, voiceDesignPrompt: card.voiceDesignPrompt,
             auditionText: text, sampleRate: audio.sampleRate, durationSeconds: Double(audio.frameCount) / Double(audio.sampleRate),
             providerID: entry.providerID, modelID: entry.modelID, seed: seed)
+        if let manuscriptLine {
+            card.timbreAnchor = VoiceTimbreAnchor(anchorID: asset.assetID, assetID: asset.assetID, fileSHA256: asset.fileSHA256,
+                generatorProviderID: entry.providerID, generatorModelID: entry.modelID, designPrompt: card.voiceDesignPrompt,
+                auditionText: text, sampleRate: audio.sampleRate, createdAtISO8601: ISO8601DateFormatter().string(from: Date()))
+            preview.readingSamplePath = try await readingSample(project: project, card: card, line: manuscriptLine).path
+        }
+        return preview
     }
 
     public func updateCharacterVoiceCard(
@@ -138,10 +154,11 @@ extension SonookEngine {
     }
 
     public func rebuildSegmentsAndReexport(
-        projectID: String, segmentIDs: [String], format: ExportFormat = .m4a, seed: UInt64 = 42,
+        projectID: String, segmentIDs: [String], format: ExportFormat = .m4a,
+        exportMode: BuildExportMode = .perChapter, seed: UInt64 = 42, allowSoftReview: Bool = false,
         onEvent: (@Sendable (BuildProgressEvent) -> Void)? = nil
     ) async throws -> SelectiveRebuildReport {
-        guard try await store.project(id: projectID) != nil else { throw EngineSDKError.projectNotFound(projectID) }
+        guard let project = try await store.project(id: projectID) else { throw EngineSDKError.projectNotFound(projectID) }
         var seen = Set<String>()
         let requested = segmentIDs.filter { seen.insert($0).inserted }
         var swapped: [String] = []
@@ -163,17 +180,36 @@ extension SonookEngine {
         let preserved = Set(verification.chapters.flatMap(\.segments).filter {
             $0.exportEligible && retained[$0.segmentID] == $0.audioAssetID
         }.map(\.segmentID))
-        let export: BookExportReport?
-        if verification.exportReady {
-            onEvent?(.init(stage: .exporting, message: "正在导出 \(format.rawValue.uppercased())"))
-            try Task.checkCancellation()
-            export = try await exportBook(projectID: projectID, format: format)
-        } else {
-            export = nil
+        let gatePassed = allowSoftReview ? verification.softExportReady : verification.exportReady
+        let blockingIDs = allowSoftReview ? verification.hardBlockingSegmentIDs : verification.blockingSegmentIDs
+        var exports: [BookExportReport] = []
+        if gatePassed {
+            var chapterSpec: String?
+            var singleFileURL: URL?
+            if exportMode == .perChapter {
+                let affected = Set(swapped.isEmpty ? requested : swapped)
+                let chapters = verification.chapters.filter { chapter in
+                    chapter.segments.contains { affected.contains($0.segmentID) }
+                }
+                if !chapters.isEmpty {
+                    chapterSpec = chapters.map { String($0.chapterNumber) }.joined(separator: ",")
+                }
+            } else if exportMode == .singleFile {
+                // An existing exportBook listening copy uses the original workspace filename.
+                let legacyURL = SonookWorkspaceLayout.defaultAudiobookOutputURL(
+                    workspaceRoot: workspaceRoot, project: project, chapterNumbers: verification.chapters.map(\.chapterNumber),
+                    totalChapterCount: try productionChapters(projectID: projectID).count, audioMode: .dry, format: format
+                )
+                if FileManager.default.fileExists(atPath: legacyURL.path) { singleFileURL = legacyURL }
+            }
+            exports = try await exportBookTargets(
+                projectID: projectID, format: format, exportMode: exportMode, explicitSingleFileURL: singleFileURL,
+                chapterSpec: chapterSpec, allowSoftReview: allowSoftReview, onEvent: onEvent
+            )
         }
         return SelectiveRebuildReport(projectID: projectID, requestedSegmentIDs: requested, swappedSegmentIDs: swapped,
             needsReviewSegmentIDs: needsReview, preservedSegmentIDs: requested.filter(preserved.contains),
-            exportPath: export?.outputPath, timelinePath: export?.timelinePath, exportReady: verification.exportReady,
-            blockingSegmentIDs: verification.blockingSegmentIDs)
+            exportPath: exports.first?.outputPath, timelinePath: exports.first?.timelinePath, exportReady: gatePassed,
+            blockingSegmentIDs: blockingIDs)
     }
 }

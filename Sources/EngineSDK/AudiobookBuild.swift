@@ -10,6 +10,14 @@ public enum BuildExportMode: String, Codable, Equatable, Sendable {
     case singleFile = "single_file"
 }
 
+private extension ProjectVerificationReport {
+    func autoExportChapterSpecs(mode: BuildExportMode, allowSoftReview: Bool) -> [String] {
+        guard mode == .perChapter || (allowSoftReview ? softExportReady : exportReady) else { return [] }
+        return chapters.filter { allowSoftReview ? $0.softExportReady : $0.exportReady }
+            .map { String($0.chapterNumber) }
+    }
+}
+
 public struct AudiobookBuildOptions: Sendable {
     public var chapterSpec: String?
     public var format: ExportFormat
@@ -95,13 +103,36 @@ public struct AudiobookBuildReport: Encodable, Sendable {
 }
 
 extension SonookEngine {
-    private func buildModel(_ kind: ModelKind, preferring hint: String? = nil) async throws -> String {
-        let entry = try await resolveModelEntry(explicitID: nil, kind: kind, preferProviderContaining: hint)
+    func buildModel(_ kind: ModelKind, preferring hint: String? = nil, id: String? = nil) async throws -> String {
+        let entry = try await resolveModelEntry(explicitID: id, kind: kind, preferProviderContaining: hint)
         var directory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: entry.localPath, isDirectory: &directory), directory.boolValue else {
             throw EngineSDKError.modelNotConfigured("Missing local model \(entry.modelID). Run `sonook model register` first.")
         }
         return entry.modelID
+    }
+
+    /// Older workspaces recorded model choices on script assets and generation jobs.
+    private func productionModels(for project: ProjectRecord?) async throws -> (String, String, String, String) {
+        var options = project?.options ?? ProductionOptions()
+        if let project {
+            if options.preferredLLMModelID == nil {
+                options.preferredLLMModelID = try await store.listAssets(projectID: project.projectID, kind: .scriptSnapshot)
+                    .last(where: { $0.provenance.modelID != nil })?.provenance.modelID
+            }
+            if options.preferredMainTTSModelID == nil || options.preferredAuditionTTSModelID == nil || options.preferredASRModelID == nil,
+               let job = try await store.listJobs(projectID: project.projectID).last(where: { $0.workflowKind == "audiobook-mlx" }) {
+                let config = try JSONDecoder().decode(AudiobookMLXJobConfig.self, from: Data(job.configJSON.utf8))
+                options.preferredMainTTSModelID = options.preferredMainTTSModelID ?? config.mainTTSModelID
+                options.preferredAuditionTTSModelID = options.preferredAuditionTTSModelID ?? config.auditionTTSModelID
+                options.preferredASRModelID = options.preferredASRModelID ?? config.asrModelID
+            }
+        }
+        let llm = try await buildModel(.llm, id: options.preferredLLMModelID)
+        let audition = try await buildModel(.tts, preferring: "voice-design", id: options.preferredAuditionTTSModelID)
+        let tts = try await buildModel(.tts, preferring: "voxcpm2", id: options.preferredMainTTSModelID)
+        let asr = try await buildModel(.asr, id: options.preferredASRModelID)
+        return (llm, audition, tts, asr)
     }
 
     private func validateBuildOutputs(source: URLResourceValues, files: [URL], directories: [URL]) throws {
@@ -188,7 +219,7 @@ extension SonookEngine {
         let options = AudiobookBuildOptions(
             chapterSpec: chapterSpec,
             format: format,
-            exportMode: .singleFile,
+            exportMode: outputURL == nil ? .perChapter : .singleFile,
             resumeExistingProject: false,
             strictReview: true,
             soundscapeEnabled: soundscapeEnabled,
@@ -263,10 +294,7 @@ extension SonookEngine {
         }
         try validateBuildOutputs(source: source, files: sidecarFiles(singleFileOutputURL.map { [$0] } ?? []), directories: baseDirectories)
 
-        let llm = try await buildModel(.llm)
-        let audition = try await buildModel(.tts, preferring: "voice-design")
-        let tts = try await buildModel(.tts, preferring: "voxcpm2")
-        let asr = try await buildModel(.asr)
+
 
         @Sendable func emit(_ event: BuildProgressEvent) {
             progress(event.message)
@@ -283,6 +311,8 @@ extension SonookEngine {
             options.resumeExistingProject
             ? try await findReusableProject(projectName: projectName, rawSHA256: rawSHA256)
             : nil
+
+        let (llm, audition, tts, asr) = try await productionModels(for: matchedExisting?.project)
 
         let project: ProjectRecord
         let id: String
@@ -303,7 +333,8 @@ extension SonookEngine {
                 emit(.init(stage: .importing, message: "已续跑工程 \(id) 并更新卷章结构（\(allChapters.count) 章）"))
             }
         } else {
-            project = Self.newProject(name: projectName)
+            project = Self.newProject(name: projectName, options: ProductionOptions(preferredLLMModelID: llm,
+                preferredAuditionTTSModelID: audition, preferredMainTTSModelID: tts, preferredASRModelID: asr))
             id = project.projectID
             let input = try BookImportInput(fileURL: sourceFileURL, projectID: id)
             let selectedPreview = try ChapterSelection.select(from: input.book.chapters, spec: options.chapterSpec)
@@ -414,81 +445,114 @@ extension SonookEngine {
         let verification = try await verifyProject(projectID: id, chapterSpec: options.chapterSpec)
         if let verify { _ = try await saveVerificationReport(verification, to: verify) }
 
-        func report(status: JobStatus, blocking: [String] = [], softReview: [String] = [], guidance: [String] = [],
-                    exports: [BookExportReport] = [], publication: PublishAudioPackReport? = nil) -> AudiobookBuildReport {
-            AudiobookBuildReport(
-                projectID: id,
-                jobID: jobID,
-                status: status,
-                blockingSegmentIDs: blocking,
-                softReviewSegmentIDs: softReview.isEmpty ? nil : softReview,
-                guidance: guidance,
-                export: exports.first,
-                exports: exports.isEmpty ? nil : exports,
-                publication: publication,
-                outputDirectory: effectiveSidecarDir?.path,
-                charactersPath: cards?.path,
-                verifyReportPath: verify?.path,
-                chapterCount: analysis.chapters.count,
-                characterCount: analysis.characterCount,
-                resumedExistingProject: resumedExisting
-            )
-        }
-
         let finished = jobStatus == .completed || jobStatus == .needsReview
         let allowSoftReview = !options.strictReview
         let gatePassed = allowSoftReview ? verification.softExportReady : verification.exportReady
         let effectiveBlocking = allowSoftReview ? verification.hardBlockingSegmentIDs : verification.blockingSegmentIDs
 
-        guard finished && gatePassed else {
-            let guidance = buildRecoveryGuidance(projectID: id, jobID: jobID, chapterSpec: options.chapterSpec,
-                                                 finished: finished, exportReady: gatePassed)
-            return report(
-                status: finished ? .needsReview : jobStatus,
-                blocking: effectiveBlocking,
-                softReview: verification.softReviewSegmentIDs,
-                guidance: guidance
-            )
-        }
-
-        emit(.init(stage: .exporting, message: "正在导出 \(plannedTargets.count) 个 \(options.format.rawValue.uppercased()) 文件"))
-        var exportedReports: [BookExportReport] = []
-        for (idx, target) in plannedTargets.enumerated() {
-            try Task.checkCancellation()
-            emit(.init(stage: .exporting, completed: idx, total: plannedTargets.count,
-                       message: "正在导出 \(target.label)"))
-            let exported = try await exportBook(
-                projectID: id,
-                format: options.format,
-                destinationURL: target.destinationURL,
-                chapterSpec: target.chapterSpec,
-                title: target.metadataTitle,
-                soundscapeEnabled: options.soundscapeEnabled,
-                soundLibraryDirectory: options.soundLibraryDirectory,
-                sfxHelperExecutable: options.sfxHelperExecutable,
-                sfxLicenseTag: options.sfxLicenseTag,
-                allowSoftReview: allowSoftReview,
-                progress: progress
-            )
-            exportedReports.append(exported)
-        }
+        let readySpecs = Set(verification.autoExportChapterSpecs(mode: options.exportMode, allowSoftReview: allowSoftReview))
+        let targets = options.exportMode == .perChapter ? plannedTargets.filter { readySpecs.contains($0.chapterSpec) } : plannedTargets
+        let exportedReports = finished && !readySpecs.isEmpty ? try await exportBookTargets(
+            targets, projectID: id, format: options.format,
+            soundscapeEnabled: options.soundscapeEnabled, soundLibraryDirectory: options.soundLibraryDirectory,
+            sfxHelperExecutable: options.sfxHelperExecutable, sfxLicenseTag: options.sfxLicenseTag,
+            allowSoftReview: allowSoftReview, progress: progress, onEvent: emit
+        ) : []
 
         let packURL = releases?.appendingPathComponent("\(SonookWorkspaceLayout.sanitizeFileNameComponent(projectName))__\(id).audiopack", isDirectory: true)
         try Task.checkCancellation()
-        let publication = options.publishPack ? try await publishAudioPack(
+        let publication = finished && gatePassed && options.publishPack ? try await publishAudioPack(
             projectID: id, chapterSpec: options.chapterSpec, outputURL: packURL,
             soundscapeEnabled: options.soundscapeEnabled,
             soundLibraryDirectory: options.soundLibraryDirectory, sfxHelperExecutable: options.sfxHelperExecutable,
             sfxLicenseTag: options.sfxLicenseTag, progress: progress
         ) : nil
 
-        emit(.init(stage: .exporting, completed: plannedTargets.count, total: plannedTargets.count, message: "已完成导出"))
-        return report(
-            status: .completed,
-            softReview: verification.softReviewSegmentIDs,
-            exports: exportedReports,
-            publication: publication
+        let outputDirectory = options.exportMode == .perChapter && finished
+            ? (exportedReports.isEmpty ? nil : exportRootDir.path) : effectiveSidecarDir?.path
+        return AudiobookBuildReport(
+            projectID: id, jobID: jobID, status: finished ? (gatePassed ? .completed : .needsReview) : jobStatus,
+            blockingSegmentIDs: effectiveBlocking,
+            softReviewSegmentIDs: verification.softReviewSegmentIDs.isEmpty ? nil : verification.softReviewSegmentIDs,
+            guidance: buildRecoveryGuidance(projectID: id, jobID: jobID, chapterSpec: options.chapterSpec,
+                                            finished: finished, exportReady: gatePassed),
+            export: exportedReports.first, exports: exportedReports.isEmpty ? nil : exportedReports,
+            publication: publication, outputDirectory: outputDirectory, charactersPath: cards?.path, verifyReportPath: verify?.path,
+            chapterCount: analysis.chapters.count, characterCount: analysis.characterCount, resumedExistingProject: resumedExisting
         )
+    }
+
+    /// Exports the selected chapters into the workspace or an explicit output directory.
+    public func exportBookTargets(
+        projectID: String,
+        format: ExportFormat,
+        exportMode: BuildExportMode = .perChapter,
+        outputDirectory: URL? = nil,
+        explicitSingleFileURL: URL? = nil,
+        chapterSpec: String? = nil,
+        title: String? = nil,
+        author: String? = nil,
+        narrator: String? = nil,
+        ambientFileURL: URL? = nil,
+        ambientGainDB: Double = -24.0,
+        ambientDuckingDB: Double = -8.0,
+        chapterGapMs: Int = 1200,
+        soundscapeEnabled: Bool = false,
+        soundLibraryDirectory: URL? = nil,
+        sfxHelperExecutable: URL? = nil,
+        sfxLicenseTag: String? = nil,
+        allowSoftReview: Bool = false,
+        progress: @escaping @Sendable (String) -> Void = { _ in },
+        onEvent: (@Sendable (BuildProgressEvent) -> Void)? = nil
+    ) async throws -> [BookExportReport] {
+        guard let project = try await store.project(id: projectID) else {
+            throw EngineSDKError.projectNotFound(projectID)
+        }
+        let allChapters = try productionChapters(projectID: projectID)
+        guard !allChapters.isEmpty else { throw EngineSDKError.sourceNotImported(projectID) }
+        let selected = try ChapterSelection.select(from: allChapters, spec: chapterSpec)
+        let exportRootDir = outputDirectory ?? SonookWorkspaceLayout.audiobooksDirectory(workspaceRoot: workspaceRoot, project: project)
+        let plannedTargets = planExportTargets(
+            exportMode: exportMode, allChapters: allChapters, selected: selected, projectName: title ?? project.name,
+            outputDir: exportRootDir, explicitSingleFileURL: exportMode == .singleFile ? explicitSingleFileURL : nil,
+            audioMode: soundscapeEnabled ? .soundscape : (ambientFileURL != nil ? .ambient : .dry), format: format
+        )
+        return try await exportBookTargets(
+            plannedTargets, projectID: projectID, format: format, author: author, narrator: narrator,
+            ambientFileURL: ambientFileURL, ambientGainDB: ambientGainDB, ambientDuckingDB: ambientDuckingDB,
+            chapterGapMs: chapterGapMs, soundscapeEnabled: soundscapeEnabled, soundLibraryDirectory: soundLibraryDirectory,
+            sfxHelperExecutable: sfxHelperExecutable, sfxLicenseTag: sfxLicenseTag, allowSoftReview: allowSoftReview,
+            progress: progress, onEvent: onEvent
+        )
+    }
+
+    // Builds pass the exact targets checked for collisions with the manuscript and sidecars.
+    private func exportBookTargets(
+        _ plannedTargets: [PlannedExportTarget], projectID: String, format: ExportFormat,
+        author: String? = nil, narrator: String? = nil, ambientFileURL: URL? = nil,
+        ambientGainDB: Double = -24, ambientDuckingDB: Double = -8, chapterGapMs: Int = 1200,
+        soundscapeEnabled: Bool, soundLibraryDirectory: URL?, sfxHelperExecutable: URL?, sfxLicenseTag: String?,
+        allowSoftReview: Bool, progress: @escaping @Sendable (String) -> Void,
+        onEvent: (@Sendable (BuildProgressEvent) -> Void)?
+    ) async throws -> [BookExportReport] {
+        let total = plannedTargets.count
+        onEvent?(.init(stage: .exporting, completed: 0, total: total, message: "正在导出 \(total) 个 \(format.rawValue.uppercased()) 文件"))
+        var exportedReports: [BookExportReport] = []
+        for (idx, target) in plannedTargets.enumerated() {
+            try Task.checkCancellation()
+            onEvent?(.init(stage: .exporting, completed: idx, total: total, message: "正在导出 \(target.label)"))
+            let report = try await exportBook(
+                projectID: projectID, format: format, destinationURL: target.destinationURL, chapterSpec: target.chapterSpec,
+                title: target.metadataTitle, author: author, narrator: narrator, ambientFileURL: ambientFileURL,
+                ambientGainDB: ambientGainDB, ambientDuckingDB: ambientDuckingDB, chapterGapMs: chapterGapMs,
+                soundscapeEnabled: soundscapeEnabled, soundLibraryDirectory: soundLibraryDirectory,
+                sfxHelperExecutable: sfxHelperExecutable, sfxLicenseTag: sfxLicenseTag,
+                allowSoftReview: allowSoftReview, progress: progress
+            )
+            exportedReports.append(report)
+        }
+        onEvent?(.init(stage: .exporting, completed: total, total: total, message: "已完成导出"))
+        return exportedReports
     }
 
     private struct PlannedExportTarget {
@@ -617,13 +681,20 @@ extension SonookEngine {
         return nil
     }
 
+    func referenceEntryForRouting(_ options: ProductionOptions?) async throws -> ModelRegistryEntry? {
+        guard options?.guidedProduction?.dubbingMode != nil, let id = options?.preferredAuditionTTSModelID else { return nil }
+        return try await resolveModelEntry(explicitID: id, kind: .tts)
+    }
+
     private func allSelectedSegmentsReusable(
         projectID: String,
         selectedChapters: [ChapterRecord],
         mainTTSEntry: ModelRegistryEntry
     ) async throws -> Bool {
         guard let catalog = try await store.loadCatalog(projectID: projectID) else { return false }
-        let audits = try await loadQualityAudits(projectID: projectID)
+        let options = try await store.project(id: projectID)?.options
+        let breeze = try await referenceEntryForRouting(options)
+        var reviewedAssets: Set<String>?
         for ch in selectedChapters {
             guard let script = try await store.loadScript(projectID: projectID, chapterID: ch.chapterID),
                   script.sourceDocumentRevision == ch.sourceDocumentRevision,
@@ -640,19 +711,25 @@ extension SonookEngine {
                 guard let card = catalog.resolveCharacter(namedOrAliased: seg.speakerID) else {
                     return false
                 }
+                let entry = options?.guidedProduction?.dubbingMode?.engine(for: seg) == .breeze ? breeze ?? mainTTSEntry : mainTTSEntry
                 let expectedFP = card.synthesisFingerprint(
                     chapterIndex: ch.chapterNumber,
                     spokenText: seg.spokenText,
                     direction: seg.direction,
-                    providerID: mainTTSEntry.providerID,
-                    modelID: mainTTSEntry.modelID,
-                    modelRevision: mainTTSEntry.revision
+                    providerID: entry.providerID,
+                    modelID: entry.modelID,
+                    modelRevision: entry.revision
                 )
                 guard asset.provenance.inputFingerprint == expectedFP else {
                     return false
                 }
-                if seg.status == .needsReview && audits.byAssetID[assetID] == nil {
-                    return false
+                if seg.status == .needsReview {
+                    if reviewedAssets == nil {
+                        let audits = try await store.loadQualityAudits(projectID: projectID,
+                            chapterID: selectedChapters.count == 1 ? ch.chapterID : nil)
+                        reviewedAssets = Set(audits.byAssetID.keys)
+                    }
+                    guard reviewedAssets?.contains(assetID) == true else { return false }
                 }
             }
         }
@@ -660,11 +737,12 @@ extension SonookEngine {
     }
 
     public func resumeBuild(
-        projectID: String, jobID: String, format: ExportFormat = .m4a, chapterSpec: String? = nil,
+        projectID: String, jobID: String, format: ExportFormat = .m4a,
+        exportMode: BuildExportMode = .perChapter, chapterSpec: String? = nil,
         onEvent: (@Sendable (BuildProgressEvent) -> Void)? = nil
     ) async throws -> AudiobookBuildReport {
         try Task.checkCancellation()
-        guard try await store.project(id: projectID) != nil else { throw EngineSDKError.projectNotFound(projectID) }
+        guard let project = try await store.project(id: projectID) else { throw EngineSDKError.projectNotFound(projectID) }
         guard let snapshot = try await jobSnapshot(jobID: jobID) else { throw EngineSDKError.jobNotFound(jobID) }
         guard snapshot.job.projectID == projectID else {
             throw EngineSDKError.invalidInput("Job '\(jobID)' does not belong to project '\(projectID)'")
@@ -680,22 +758,17 @@ extension SonookEngine {
         let verification = try await verifyProject(projectID: projectID, chapterSpec: chapterSpec)
         try Task.checkCancellation()
         let characterCount = try await store.loadCatalog(projectID: projectID)?.cards.count
-        let export: BookExportReport?
-        if finished && verification.exportReady {
-            onEvent?(.init(stage: .exporting, message: "正在导出 \(format.rawValue.uppercased())"))
-            try Task.checkCancellation()
-            export = try await exportBook(projectID: projectID, format: format, chapterSpec: chapterSpec)
-        } else {
-            export = nil
-        }
+        let exports = finished && verification.exportReady ? try await exportBookTargets(
+            projectID: projectID, format: format, exportMode: exportMode, chapterSpec: chapterSpec, onEvent: onEvent
+        ) : []
         let guidance = buildRecoveryGuidance(projectID: projectID, jobID: jobID, chapterSpec: chapterSpec,
                                              finished: finished, exportReady: verification.exportReady)
         return AudiobookBuildReport(projectID: projectID, jobID: jobID,
-            status: finished ? (export == nil ? .needsReview : .completed) : status,
+            status: finished ? (exports.isEmpty ? .needsReview : .completed) : status,
             blockingSegmentIDs: verification.blockingSegmentIDs,
             softReviewSegmentIDs: verification.softReviewSegmentIDs.isEmpty ? nil : verification.softReviewSegmentIDs,
-            guidance: guidance, export: export, exports: export.map { [$0] }, publication: nil,
-            outputDirectory: export.map { URL(fileURLWithPath: $0.outputPath).deletingLastPathComponent().path },
+            guidance: guidance, export: exports.first, exports: exports.isEmpty ? nil : exports, publication: nil,
+            outputDirectory: exports.isEmpty ? nil : SonookWorkspaceLayout.audiobooksDirectory(workspaceRoot: workspaceRoot, project: project).path,
             charactersPath: nil, verifyReportPath: nil, chapterCount: verification.chapters.count,
             characterCount: characterCount, resumedExistingProject: true)
     }
@@ -705,6 +778,7 @@ extension SonookEngine {
     public func resumeProjectBuild(
         projectID: String,
         format: ExportFormat = .m4a,
+        exportMode: BuildExportMode = .perChapter,
         chapterSpec: String? = nil,
         strictReview: Bool = false,
         maxRepairRounds: Int = 2,
@@ -714,7 +788,7 @@ extension SonookEngine {
         onJobCreated: (@Sendable (_ projectID: String, _ jobID: String) -> Void)? = nil
     ) async throws -> AudiobookBuildReport {
         try Task.checkCancellation()
-        guard try await store.project(id: projectID) != nil else {
+        guard let project = try await store.project(id: projectID) else {
             throw EngineSDKError.projectNotFound(projectID)
         }
         let allChapters = try productionChapters(projectID: projectID)
@@ -722,10 +796,7 @@ extension SonookEngine {
             throw EngineSDKError.sourceNotImported(projectID)
         }
         let selected = try ChapterSelection.select(from: allChapters, spec: chapterSpec)
-        let llm = try await buildModel(.llm)
-        let audition = try await buildModel(.tts, preferring: "voice-design")
-        let tts = try await buildModel(.tts, preferring: "voxcpm2")
-        let asr = try await buildModel(.asr)
+        let (llm, audition, tts, asr) = try await productionModels(for: project)
 
         @Sendable func emit(_ event: BuildProgressEvent) {
             progress(event.message)
@@ -792,21 +863,11 @@ extension SonookEngine {
         let gatePassed = allowSoftReview ? verification.softExportReady : verification.exportReady
         let effectiveBlocking = allowSoftReview ? verification.hardBlockingSegmentIDs : verification.blockingSegmentIDs
 
-        let export: BookExportReport?
-        if finished && gatePassed {
-            emit(.init(stage: .exporting, message: "正在导出 \(format.rawValue.uppercased())"))
-            try Task.checkCancellation()
-            export = try await exportBook(
-                projectID: projectID,
-                format: format,
-                chapterSpec: chapterSpec,
-                allowSoftReview: allowSoftReview,
-                progress: progress
-            )
-            emit(.init(stage: .exporting, completed: 1, total: 1, message: "已完成导出"))
-        } else {
-            export = nil
-        }
+        let readySpecs = verification.autoExportChapterSpecs(mode: exportMode, allowSoftReview: allowSoftReview)
+        let exports = finished && !readySpecs.isEmpty ? try await exportBookTargets(
+            projectID: projectID, format: format, exportMode: exportMode, chapterSpec: readySpecs.joined(separator: ","),
+            allowSoftReview: allowSoftReview, progress: progress, onEvent: emit
+        ) : []
 
         let guidance = buildRecoveryGuidance(
             projectID: projectID,
@@ -818,14 +879,14 @@ extension SonookEngine {
         return AudiobookBuildReport(
             projectID: projectID,
             jobID: jobID,
-            status: finished ? (export == nil ? .needsReview : .completed) : jobStatus,
+            status: finished ? (gatePassed ? .completed : .needsReview) : jobStatus,
             blockingSegmentIDs: effectiveBlocking,
             softReviewSegmentIDs: verification.softReviewSegmentIDs.isEmpty ? nil : verification.softReviewSegmentIDs,
             guidance: guidance,
-            export: export,
-            exports: export.map { [$0] },
+            export: exports.first,
+            exports: exports.isEmpty ? nil : exports,
             publication: nil,
-            outputDirectory: export.map { URL(fileURLWithPath: $0.outputPath).deletingLastPathComponent().path },
+            outputDirectory: exports.isEmpty ? nil : SonookWorkspaceLayout.audiobooksDirectory(workspaceRoot: workspaceRoot, project: project).path,
             charactersPath: nil,
             verifyReportPath: nil,
             chapterCount: analysis.chapters.count,

@@ -264,12 +264,14 @@ class SVoxUnifiedCFM: Module {
         patchSize: Int,
         cond: MLXArray,
         temperature: Float = 1.0,
-        cfgValue: Float = 1.0
+        cfgValue: Float = 1.0,
+        initialNoise: MLXArray? = nil
     ) -> MLXArray {
         let B = mu.dim(0)
         let T = patchSize
 
-        let z = MLXRandom.normal([B, inChannels, T]).asType(mu.dtype) * temperature
+        let noise = initialNoise ?? MLXRandom.normal([B, inChannels, T])
+        let z = noise.asType(mu.dtype) * temperature
 
         if sampleSchedule?.steps != nTimesteps || sampleSchedule?.batch != 2 * B || scheduleInputDType != z.dtype {
             let tSpan = Self.swaySchedule(nTimesteps: nTimesteps)

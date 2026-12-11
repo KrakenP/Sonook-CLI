@@ -48,7 +48,7 @@ extension SonookEngine {
             let names = Dictionary(cards.map { ($0.characterID, $0.canonicalName) }, uniquingKeysWith: { first, _ in first })
             let entries = (media.timeline?.entries ?? []).filter { $0.chapterID == chapter.chapterID }
             let timings = Dictionary(entries.map { ($0.segmentID, $0) }, uniquingKeysWith: { first, _ in first })
-            let audits = try await loadQualityAudits(projectID: projectID, chapterID: chapter.chapterID)
+            let audits = try await store.loadQualityAudits(projectID: projectID, chapterID: chapter.chapterID)
             for segment in script.segments {
                 let assetID = segment.audioArtifactID
                 var path: String?
@@ -75,6 +75,10 @@ extension SonookEngine {
     public func auditionAudioURL(forCharacterID characterID: String, inProjectID projectID: String) async throws -> URL? {
         let catalog = try await store.loadCatalog(projectID: projectID)
         guard let card = catalog?.cards.first(where: { $0.characterID == characterID }), card.timbreAnchor != nil else { return nil }
+        if let project = try await store.project(id: projectID), project.options.guidedProduction != nil {
+            guard let line = try await manuscriptAuditions(projectID: projectID)[characterID] else { return nil }
+            return try await readingSample(project: project, card: card, line: line)
+        }
         return try? await ModelResourceManager.resolveVerifiedTimbreAnchorURL(for: card, artifactStore: store).fileURL
     }
 
@@ -99,35 +103,35 @@ extension SonookEngine {
         let directory = SonookWorkspaceLayout.audiobooksDirectory(workspaceRoot: workspaceRoot, project: project)
         guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey]
-        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys),
-                                                               options: .skipsHiddenFiles)
-        let dated = files.compactMap { url -> (url: URL, date: Date)? in
+        guard let files = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: Array(keys),
+                                                         options: [.skipsHiddenFiles]) else { return [] }
+        var dated: [(url: URL, date: Date)] = []
+        for case let url as URL in files {
             guard ["m4a", "m4b", "wav"].contains(url.pathExtension.lowercased()),
-                  let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true else { return nil }
-            // Keep the same workspace path spelling that exportBook returned, including symlinked roots.
-            return (directory.appendingPathComponent(url.lastPathComponent), values.contentModificationDate ?? .distantPast)
+                  let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true else { continue }
+            // Enumeration may resolve a symlink in the workspace path. Reattach the relative path to the original root.
+            let relativePath = url.pathComponents.suffix(files.level).joined(separator: "/")
+            dated.append((directory.appendingPathComponent(relativePath), values.contentModificationDate ?? .distantPast))
         }
         return dated.sorted {
-            if $0.date == $1.date { return $0.url.lastPathComponent < $1.url.lastPathComponent }
+            if $0.date == $1.date { return $0.url.path < $1.url.path }
             return $0.date > $1.date
         }.map { ReaderExport(audioURL: $0.url) }
     }
 
     private func readerMedia(for project: ProjectRecord, chapterID: String, preferredAudioURL: URL?) throws
         -> (export: ReaderExport?, timeline: RenderedBookTimeline?) {
+        var exports = try readerExports(for: project)
         if let preferredAudioURL, preferredAudioURL.isFileURL,
            (try? preferredAudioURL.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true {
-            let export = ReaderExport(audioURL: preferredAudioURL)
-            return (export, export.loadTimeline())
+            exports.removeAll { $0.audioURL == preferredAudioURL }
+            exports.insert(ReaderExport(audioURL: preferredAudioURL), at: 0)
         }
-        let exports = try readerExports(for: project)
-        var newestTimeline: RenderedBookTimeline?
-        for (index, export) in exports.enumerated() {
+        for export in exports {
             guard let timeline = export.loadTimeline() else { continue }
             if timeline.entries.contains(where: { $0.chapterID == chapterID }) { return (export, timeline) }
-            if index == 0 { newestTimeline = timeline }
         }
-        return (exports.first, newestTimeline)
+        return (exports.first { $0.timelineURL == nil }, nil)
     }
 }
 

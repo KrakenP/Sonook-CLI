@@ -84,7 +84,8 @@ public enum DialogueAttributionValidator: Sendable {
         }
         return zip(units, turns).map { unit, turn in
             .init(index: unit.index, speakerID: turn.speaker, emotion: turn.prediction?.emotion ?? (unit.isQuotedDialogue ? "natural" : "calm"),
-                  styleInstruction: turn.prediction?.styleInstruction ?? "", pauseAfterMs: turn.prediction?.pauseAfterMs ?? 350,
+                  styleInstruction: turn.prediction?.styleInstruction ?? "", dubbingEngine: turn.prediction?.dubbingEngine,
+                  pauseAfterMs: turn.prediction?.pauseAfterMs ?? 350,
                   confidence: turn.confidence, evidence: turn.evidence, needsReviewReason: turn.reason)
         }
     }

@@ -30,6 +30,11 @@ final class SQLiteDatabase {
                 try executeScript(migrations[index])
                 try execute("INSERT INTO schema_migrations(version) VALUES (?)", [String(index + 1)])
             }
+            // An access index also works with existing v5 readers and workspaces.
+            try executeScript("""
+                CREATE INDEX IF NOT EXISTS assets_by_kind_and_chapter
+                ON assets(project_id, json_extract(document,'$.kind'), json_extract(document,'$.provenance.chapter_id'), asset_id)
+                """)
         }
     }
 

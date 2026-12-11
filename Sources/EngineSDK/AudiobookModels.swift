@@ -154,6 +154,11 @@ public struct BookAnalysisReport: Codable, Equatable, Sendable {
 public struct AudiobookMLXJobConfig: Codable, Equatable, Sendable {
     public let chapterIDs: [String]
     public let chapterNumbersByID: [String: Int]
+    public let dubbingMode: DubbingMode?
+    public func speechModelID(for segment: ScriptSegment) -> String {
+        dubbingMode?.engine(for: segment) == .breeze ? auditionTTSModelID : mainTTSModelID
+    }
+
     public let auditionTTSModelID: String
     public let mainTTSModelID: String
     public let asrModelID: String
@@ -167,6 +172,7 @@ public struct AudiobookMLXJobConfig: Codable, Equatable, Sendable {
         auditionTTSModelID: String,
         mainTTSModelID: String,
         asrModelID: String,
+        dubbingMode: DubbingMode? = nil,
         seed: UInt64 = 42,
         stopAfterCompletedNodes: Int? = nil,
         maxRepairRounds: Int = 2
@@ -175,6 +181,7 @@ public struct AudiobookMLXJobConfig: Codable, Equatable, Sendable {
         self.chapterNumbersByID = chapterNumbersByID
         self.auditionTTSModelID = auditionTTSModelID
         self.mainTTSModelID = mainTTSModelID
+        self.dubbingMode = dubbingMode
         self.asrModelID = asrModelID
         self.seed = seed
         self.stopAfterCompletedNodes = stopAfterCompletedNodes
@@ -187,6 +194,7 @@ public struct AudiobookMLXJobConfig: Codable, Equatable, Sendable {
         chapterNumbersByID = try c.decode([String: Int].self, forKey: .chapterNumbersByID)
         auditionTTSModelID = try c.decode(String.self, forKey: .auditionTTSModelID)
         mainTTSModelID = try c.decode(String.self, forKey: .mainTTSModelID)
+        dubbingMode = try c.decodeIfPresent(DubbingMode.self, forKey: .dubbingMode)
         asrModelID = try c.decode(String.self, forKey: .asrModelID)
         seed = try c.decode(UInt64.self, forKey: .seed)
         stopAfterCompletedNodes = try c.decodeIfPresent(Int.self, forKey: .stopAfterCompletedNodes)
@@ -196,6 +204,7 @@ public struct AudiobookMLXJobConfig: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case chapterIDs = "chapter_ids"
         case chapterNumbersByID = "chapter_numbers_by_id"
+        case dubbingMode = "dubbing_mode"
         case auditionTTSModelID = "audition_tts_model_id"
         case mainTTSModelID = "main_tts_model_id"
         case asrModelID = "asr_model_id"
@@ -618,6 +627,7 @@ public struct BookExportReport: Codable, Equatable, Sendable {
     public let renderFingerprint: String
     public let drySegmentAssetSHA256s: [String: String]
     public let verifiedM4B: M4BVerificationReport?
+    public let reusedExisting: Bool?
 
     public init(
         projectID: String,
@@ -632,7 +642,8 @@ public struct BookExportReport: Codable, Equatable, Sendable {
         ambientAssetID: String?,
         renderFingerprint: String,
         drySegmentAssetSHA256s: [String: String],
-        verifiedM4B: M4BVerificationReport?
+        verifiedM4B: M4BVerificationReport?,
+        reusedExisting: Bool? = nil
     ) {
         self.projectID = projectID
         self.format = format
@@ -647,6 +658,7 @@ public struct BookExportReport: Codable, Equatable, Sendable {
         self.renderFingerprint = renderFingerprint
         self.drySegmentAssetSHA256s = drySegmentAssetSHA256s
         self.verifiedM4B = verifiedM4B
+        self.reusedExisting = reusedExisting
     }
 
     enum CodingKeys: String, CodingKey {
@@ -663,5 +675,6 @@ public struct BookExportReport: Codable, Equatable, Sendable {
         case renderFingerprint = "render_fingerprint"
         case drySegmentAssetSHA256s = "dry_segment_asset_sha256s"
         case verifiedM4B = "verified_m4b"
+        case reusedExisting = "reused_existing"
     }
 }

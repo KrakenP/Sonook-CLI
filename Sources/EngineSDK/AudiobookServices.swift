@@ -1,6 +1,7 @@
 import AudioCore
 import AudioRenderKit
 import ContentKit
+import Darwin
 import DirectorKit
 import Foundation
 import ModelRuntime
@@ -128,7 +129,6 @@ extension SonookEngine {
         }
         let allChapters = try await store.listChapters(projectID: projectID, sourceDocumentRevision: sourceDoc.sourceDocumentRevision)
         let selectedChapters = try ChapterSelection.select(from: allChapters, spec: chapterSpec)
-        let normalizedUTF8 = try await store.readVerifiedData(for: sourceDoc.normalizedAssetID)
 
         let llmEntry = try await resolveModelEntry(
             explicitID: llmModelID ?? project.options.preferredLLMModelID,
@@ -184,6 +184,7 @@ extension SonookEngine {
             chaptersToAnalyze = selectedChapters
         }
 
+        let normalizedUTF8 = try await store.readVerifiedData(for: sourceDoc.normalizedAssetID)
         let initialMemories = try await store.chapterMemoriesUpTo(projectID: projectID, maxChapterNumber: Int.max)
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -204,7 +205,7 @@ extension SonookEngine {
                     try Task.checkCancellation()
                     if let cached = cachedMap[chapter.chapterID] {
                         batchSummaries.append(cached)
-                        onEvent?(.init(stage: .analyzing, completed: index + 1, total: selectedChapters.count,
+                        onEvent?(.init(stage: .analyzing, chapterID: chapter.chapterID, subphase: "chapter_analyzed", completed: index + 1, total: selectedChapters.count,
                                        message: "第 \(chapter.chapterNumber) 章已复用分析缓存"))
                         continue
                     }
@@ -239,6 +240,7 @@ extension SonookEngine {
                         sourceDocumentRevision: chapter.sourceDocumentRevision,
                         priorMemories: spoilerFreeMemories,
                         maxRosterSize: 20,
+                        selectDubbingEngine: project.options.guidedProduction?.dubbingMode == .smart,
                         stderrLog: progress
                     )
                     rollingCatalog = output.catalog
@@ -255,6 +257,7 @@ extension SonookEngine {
                                 speakerID: $0.speakerID,
                                 emotion: $0.emotion,
                                 styleInstruction: $0.styleInstruction,
+                                dubbingEngine: $0.dubbingEngine,
                                 pauseAfterMs: $0.pauseAfterMs,
                                 confidence: $0.confidence,
                                 evidence: $0.evidence,
@@ -313,7 +316,7 @@ extension SonookEngine {
                         scriptAssetID: scriptAsset.assetID,
                         proposedStagesCount: proposedCount
                     ))
-                    onEvent?(.init(stage: .analyzing, completed: index + 1, total: selectedChapters.count,
+                    onEvent?(.init(stage: .analyzing, chapterID: chapter.chapterID, subphase: "chapter_analyzed", completed: index + 1, total: selectedChapters.count,
                                    message: "第 \(chapter.chapterNumber) 章完成，\(scriptDoc.segments.count) 个片段，已识别 \(output.catalog.cards.count) 个角色"))
                 }
                 let finalCatalog = rollingCatalog ?? CharacterVoiceCatalog(projectID: projectID, revision: 1, cards: [NarrativeAnalyzer.defaultNarratorCard()])
@@ -419,6 +422,13 @@ extension SonookEngine {
             throw EngineSDKError.projectNotFound(projectID)
         }
         return SonookWorkspaceLayout.projectOutputDirectory(workspaceRoot: workspaceRoot, project: project)
+    }
+
+    public func projectAudiobooksDirectory(projectID: String) async throws -> URL {
+        guard let project = try await store.project(id: projectID) else {
+            throw EngineSDKError.projectNotFound(projectID)
+        }
+        return SonookWorkspaceLayout.audiobooksDirectory(workspaceRoot: workspaceRoot, project: project)
     }
 
     public func defaultCharactersMarkdownURL(projectID: String) async throws -> URL {
@@ -531,6 +541,7 @@ extension SonookEngine {
             auditionTTSModelID: auditionEntry.modelID,
             mainTTSModelID: mainEntry.modelID,
             asrModelID: asrEntry.modelID,
+            dubbingMode: project.options.guidedProduction?.dubbingMode,
             seed: seed,
             stopAfterCompletedNodes: stopAfterCompletedNodes,
             maxRepairRounds: maxRepairRounds
@@ -584,7 +595,7 @@ extension SonookEngine {
                     jobID: jobID,
                     kind: "mlx_book_tts_segment",
                     priority: priority,
-                    inputFingerprint: "book_tts|\(seg.segmentID)|\(seg.sourceSpan.start)-\(seg.sourceSpan.endExclusive)|\(mainEntry.modelID)|\(seed)",
+                    inputFingerprint: "book_tts|\(seg.segmentID)|\(seg.sourceSpan.start)-\(seg.sourceSpan.endExclusive)|\(cfg.speechModelID(for: seg))|\(seed)",
                     payloadJSON: payloadJSON,
                     maxAttempts: 2,
                     createdAtISO8601: now
@@ -663,7 +674,7 @@ extension SonookEngine {
         let chapterNumber = chapterRecord?.chapterNumber ?? 1
 
         let mainEntry = try await resolveModelEntry(
-            explicitID: mainTTSModelID ?? project.options.preferredMainTTSModelID,
+            explicitID: mainTTSModelID ?? project.options.speechModelID(for: located.segment),
             kind: .tts,
             preferProviderContaining: "voxcpm2"
         )
@@ -773,51 +784,47 @@ extension SonookEngine {
         assetIntact: Bool,
         audit: SegmentQualityAudit?
     ) -> Bool {
-        guard assetIntact else { return true }
-        switch segment.status {
-        case .pending, .failed:
+        guard assetIntact, segment.status != .pending, segment.status != .failed else { return true }
+        guard let audit else { return false }
+        let hardReasons: Set<String> = [
+            QualityReason.truncated.rawValue,
+            QualityReason.silent.rawValue,
+            QualityReason.clipping.rawValue,
+            QualityReason.internalSilence.rawValue
+        ]
+        if audit.failureReasons.contains(where: { hardReasons.contains($0) }) {
             return true
-        case .verified:
-            return false
-        case .synthesized, .needsReview:
-            guard let audit else { return false }
-            let hardReasons: Set<String> = [
-                QualityReason.truncated.rawValue,
-                QualityReason.silent.rawValue,
-                QualityReason.clipping.rawValue,
-                QualityReason.internalSilence.rawValue
-            ]
-            if audit.failureReasons.contains(where: { hardReasons.contains($0) }) {
-                return true
-            }
-            let normalizedRefLen = max(1, ChineseCERCalculator.normalize(segment.spokenText, normalizeNumerals: true).count)
-            // Short 1-3 character interjections/onomatopoeia (e.g. "沙沙", "嗤——") often trigger high ASR CER
-            // even when audio is intact; treat them as soft spot-checks unless audio integrity failed.
-            if normalizedRefLen >= 6 && audit.adjustedCER > 0.35 {
-                return true
-            }
-            if normalizedRefLen >= 4 && audit.adjustedCER > 0.50 {
-                return true
-            }
-            if audit.deletions >= 3 && Double(audit.deletions) / Double(normalizedRefLen) > 0.15 {
-                return true
-            }
-            if audit.insertions >= 4 && Double(audit.insertions) / Double(normalizedRefLen) > 0.20 {
-                return true
-            }
-            return false
         }
+        guard segment.status != .verified else { return false }
+        let normalizedRefLen = max(1, ChineseCERCalculator.normalize(segment.spokenText, normalizeNumerals: true).count)
+        if audit.deletions >= 3 && Double(audit.deletions) / Double(normalizedRefLen) > 0.15 {
+            return true
+        }
+        if audit.insertions >= 4 && Double(audit.insertions) / Double(normalizedRefLen) > 0.20 {
+            return true
+        }
+        // Intact short interjections such as "沙沙" only need a spot-check for high CER.
+        guard normalizedRefLen >= 4 else { return false }
+        let threshold = normalizedRefLen >= 6 ? 0.35 : 0.50
+        guard audit.adjustedCER > threshold else { return false }
+        guard !audit.rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return true }
+        let syllableCER = ChineseHomophoneMatcher.syllableCER(reference: segment.spokenText, hypothesis: audit.rawTranscript)
+        return min(audit.adjustedCER, syllableCER) > threshold
     }
 
-    private func inspectBook(projectID: String, chapterSpec: String?, m4bURL: URL? = nil, allowSoftReview: Bool = false) async throws
-        -> (report: ProjectVerificationReport, chapters: [(chapter: ChapterRecord, script: ScriptDocument)], totalChapterCount: Int) {
+    typealias InspectedBook = (report: ProjectVerificationReport, chapters: [(chapter: ChapterRecord, script: ScriptDocument)], totalChapterCount: Int)
+
+    private func inspectBook(projectID: String, chapterSpec: String?, m4bURL: URL? = nil, allowSoftReview: Bool = false) async throws -> InspectedBook {
         guard try await store.project(id: projectID) != nil else {
             throw EngineSDKError.projectNotFound(projectID)
         }
         let allChapters = try productionChapters(projectID: projectID)
         guard !allChapters.isEmpty else { throw EngineSDKError.sourceNotImported(projectID) }
         let selectedChapters = try ChapterSelection.select(from: allChapters, spec: chapterSpec)
-        let audits = try await loadQualityAudits(projectID: projectID)
+        let audits = try await store.loadQualityAudits(
+            projectID: projectID,
+            chapterID: selectedChapters.count == 1 ? selectedChapters[0].chapterID : nil
+        )
         var chapters: [(chapter: ChapterRecord, script: ScriptDocument)] = []
         var chapterReports: [ChapterVerificationReport] = []
         var allBlocking: [String] = []
@@ -997,20 +1004,18 @@ extension SonookEngine {
         guard let project = try await store.project(id: projectID) else {
             throw EngineSDKError.projectNotFound(projectID)
         }
-        let render = try await renderBook(projectID: projectID, chapterSpec: chapterSpec, chapterGapMs: chapterGapMs,
-            ambientFileURL: ambientFileURL, ambientGainDB: ambientGainDB, ambientDuckingDB: ambientDuckingDB,
+        let inspected = try await inspectBookForExport(projectID: projectID, chapterSpec: chapterSpec, ambientFileURL: ambientFileURL,
             soundscapeEnabled: soundscapeEnabled, soundLibraryDirectory: soundLibraryDirectory,
-            sfxHelperExecutable: sfxHelperExecutable, sfxLicenseTag: sfxLicenseTag,
-            allowSoftReview: allowSoftReview, progress: progress)
-        let timeline = render.timeline
+            sfxHelperExecutable: sfxHelperExecutable, sfxLicenseTag: sfxLicenseTag, allowSoftReview: allowSoftReview)
         let bookTitle = title ?? project.name
+        let audioMode: ExportAudioMode = soundscapeEnabled ? .soundscape : (ambientFileURL == nil ? .dry : .ambient)
         let resolvedDestinationURL = destinationURL ?? SonookWorkspaceLayout.defaultAudiobookOutputURL(
             workspaceRoot: workspaceRoot,
             project: project,
             title: bookTitle,
-            chapterNumbers: render.chapters.map(\.chapter.chapterNumber),
-            totalChapterCount: render.totalChapterCount,
-            audioMode: render.audioMode,
+            chapterNumbers: inspected.chapters.map(\.chapter.chapterNumber),
+            totalChapterCount: inspected.totalChapterCount,
+            audioMode: audioMode,
             format: format
         )
         let assetsRoot = workspaceRoot.appendingPathComponent(SonookWorkspaceLayout.assetsFolderName)
@@ -1023,7 +1028,7 @@ extension SonookEngine {
         guard !insideAssets else {
             throw EngineSDKError.invalidInput("Export destination is inside immutable workspace assets")
         }
-        try FileManager.default.createDirectory(at: resolvedDestinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let timelineURL = resolvedDestinationURL.deletingPathExtension().appendingPathExtension("timeline.json")
 
         let metadata = BookExportMetadata(
             title: bookTitle,
@@ -1032,6 +1037,33 @@ extension SonookEngine {
             languageTag: "zh-Hans"
         )
 
+        func report(for timeline: RenderedBookTimeline, dryHashes: [String: String], ambientAssetID: String? = nil,
+                    verifiedM4B: M4BVerificationReport?, reusedExisting: Bool? = nil) -> BookExportReport {
+            BookExportReport(projectID: projectID, format: format, outputPath: resolvedDestinationURL.path,
+                timelinePath: timelineURL.path, sampleRate: timeline.sampleRate, durationSeconds: timeline.totalDurationSeconds,
+                chapterCount: timeline.chapters.count, segmentCount: timeline.entries.count, ambientMixed: timeline.ambientMixed,
+                ambientAssetID: ambientAssetID, renderFingerprint: timeline.renderFingerprint, drySegmentAssetSHA256s: dryHashes,
+                verifiedM4B: verifiedM4B, reusedExisting: reusedExisting)
+        }
+
+        let previousTimeline = audioMode == .dry ? Self.readExportTimeline(at: timelineURL) : nil
+        if let previousTimeline, author == nil, narrator == nil, chapterGapMs == 1200 || inspected.chapters.count <= 1,
+           let existing = try await reusableBookExport(inspected, destination: resolvedDestinationURL, timeline: previousTimeline,
+                                                       format: format, metadata: metadata) {
+            progress("[Export] Reusing unchanged \(format.rawValue.uppercased()) at \(resolvedDestinationURL.path)")
+            return report(for: previousTimeline, dryHashes: existing.dryHashes, verifiedM4B: existing.verifiedM4B, reusedExisting: true)
+        }
+
+        let render = try await renderBook(projectID: projectID, inspected: inspected, chapterGapMs: chapterGapMs,
+            ambientFileURL: ambientFileURL, ambientGainDB: ambientGainDB, ambientDuckingDB: ambientDuckingDB,
+            soundscapeEnabled: soundscapeEnabled, soundLibraryDirectory: soundLibraryDirectory,
+            sfxHelperExecutable: sfxHelperExecutable, sfxLicenseTag: sfxLicenseTag, progress: progress)
+        var timeline = render.timeline
+        let directory = resolvedDestinationURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // Inspect and identify our own encoding before publishing it, even if another export targets this path.
+        let staged = directory.appendingPathComponent(".sonook-\(UUID().uuidString).\(format.rawValue)")
+        defer { try? FileManager.default.removeItem(at: staged) }
         progress("[Export] Encoding \(format.rawValue.uppercased()) to \(resolvedDestinationURL.path)...")
         try await BookExporter.export(
             samples: render.samples,
@@ -1039,49 +1071,127 @@ extension SonookEngine {
             format: format,
             markers: timeline.chapters,
             metadata: metadata,
-            to: resolvedDestinationURL
+            to: staged
         )
 
         let verifiedM4B: M4BVerificationReport?
         if format == .m4b {
-            verifiedM4B = try await M4BChapterReader.inspect(url: resolvedDestinationURL)
+            verifiedM4B = try await M4BChapterReader.inspect(url: staged)
             progress("[Export] Verified M4B readback: \(verifiedM4B?.chapters.count ?? 0) embedded chapter(s).")
         } else {
             verifiedM4B = nil
         }
 
-        let timelineURL = resolvedDestinationURL
-            .deletingPathExtension()
-            .appendingPathExtension("timeline.json")
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        try enc.encode(timeline).write(to: timelineURL, options: .atomic)
-
-        return BookExportReport(
-            projectID: projectID,
-            format: format,
-            outputPath: resolvedDestinationURL.path,
-            timelinePath: timelineURL.path,
-            sampleRate: timeline.sampleRate,
-            durationSeconds: timeline.totalDurationSeconds,
-            chapterCount: timeline.chapters.count,
-            segmentCount: timeline.entries.count,
-            ambientMixed: timeline.ambientMixed,
-            ambientAssetID: render.ambientAssetID,
-            renderFingerprint: timeline.renderFingerprint,
-            drySegmentAssetSHA256s: render.drySegmentHashes,
-            verifiedM4B: verifiedM4B
-        )
+        var files: [String: ExportedAudioFile] = [:]
+        if var previous = previousTimeline {
+            let previousFiles = previous.exportedFiles
+            previous.exportedFiles = nil
+            if timeline == previous { files = previousFiles ?? [:] }
+        }
+        files[format.rawValue] = ExportedAudioFile(at: staged, format: format, metadata: metadata)
+        timeline.exportedFiles = files
+        let sidecar = try enc.encode(timeline)
+        guard rename(staged.path, resolvedDestinationURL.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        try sidecar.write(to: timelineURL, options: .atomic)
+        return report(for: timeline, dryHashes: render.drySegmentHashes, ambientAssetID: render.ambientAssetID, verifiedM4B: verifiedM4B)
     }
 
     struct RenderedProduction {
-        let chapters: [(chapter: ChapterRecord, script: ScriptDocument)]
-        let totalChapterCount: Int
         let samples: [Float]
         let timeline: RenderedBookTimeline
-        let audioMode: ExportAudioMode
         let ambientAssetID: String?
         let drySegmentHashes: [String: String]
+    }
+
+    private static func readExportTimeline(at url: URL) -> RenderedBookTimeline? {
+        guard let file = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              file.isRegularFile == true, (file.fileSize ?? 0) > 0,
+              let data = try? Data(contentsOf: url),
+              let timeline = try? JSONDecoder().decode(RenderedBookTimeline.self, from: data),
+              timeline.schemaVersion == AudioCoreInfo.currentSchemaVersion else { return nil }
+        return timeline
+    }
+
+    private func reusableBookExport(_ inspected: InspectedBook, destination: URL, timeline: RenderedBookTimeline,
+                                    format: ExportFormat, metadata: BookExportMetadata) async throws
+        -> (dryHashes: [String: String], verifiedM4B: M4BVerificationReport?)? {
+        guard let output = ExportedAudioFile(at: destination, format: format, metadata: metadata),
+              !timeline.ambientMixed, timeline.sampleRate > 0, timeline.totalFrames > 0,
+              timeline.totalDurationSeconds == Double(timeline.totalFrames) / Double(timeline.sampleRate) else { return nil }
+
+        if let recordedFiles = timeline.exportedFiles {
+            guard output == recordedFiles[format.rawValue] else { return nil }
+        } else {
+            // Legacy timelines can identify their audio only when the basename is unambiguous.
+            let stem = destination.deletingPathExtension()
+            guard destination.pathExtension.lowercased() == format.rawValue,
+                  !ExportFormat.allCases.contains(where: {
+                      $0 != format && FileManager.default.fileExists(atPath: stem.appendingPathExtension($0.rawValue).path)
+                  }) else { return nil }
+            if format == .m4b, !(await M4BChapterReader.matchesDefaultMetadata(at: destination, title: metadata.title)) { return nil }
+        }
+
+        let chapters = inspected.chapters
+        let titles = chapters.map(\.chapter.title)
+        guard timeline.chapters.map(\.title) == titles,
+              timeline.chapters.map(\.chapterID) == chapters.map(\.chapter.chapterID),
+              timeline.entries.count == inspected.report.totalSegments else { return nil }
+
+        var orderedHashes: [String] = []
+        var dryHashes: [String: String] = [:]
+        var masterSampleRate = 48_000
+        for (index, item) in chapters.enumerated() {
+            try Task.checkCancellation()
+            let segments = item.script.segments
+            for (offset, segment) in segments.enumerated() {
+                let entry = timeline.entries[orderedHashes.count]
+                let isLast = offset == segments.count - 1
+                guard entry.chapterID == item.chapter.chapterID, entry.segmentID == segment.segmentID,
+                      entry.speakerID == segment.speakerID, entry.sourceSpan == segment.sourceSpan,
+                      entry.pauseAfterMs == (isLast ? 0 : (segment.direction.pauseAfterMs ?? 350)),
+                      let id = segment.audioArtifactID, let record = try await store.asset(id: id) else { return nil }
+                if orderedHashes.isEmpty { masterSampleRate = record.sampleRate ?? 48_000 }
+                orderedHashes.append(record.fileSHA256)
+                dryHashes[segment.segmentID] = record.fileSHA256
+                // A prior non-default gap also has the same fingerprint when switching back to the default.
+                if isLast && index + 1 < chapters.count {
+                    let end = timeline.chapters[index].endFrameExclusive
+                    guard let gapFrames = Int64(exactly: (Double(masterSampleRate) * 1200 / 1000).rounded(.towardZero)),
+                          entry.endFrameExclusive >= 0, end >= entry.endFrameExclusive,
+                          end - entry.endFrameExclusive == gapFrames else { return nil }
+                }
+            }
+        }
+        guard timeline.sampleRate == masterSampleRate,
+              timeline.renderFingerprint == Self.renderFingerprint(for: inspected, sampleRate: masterSampleRate,
+                                                                  segmentHashes: orderedHashes) else { return nil }
+
+        let duration: Double
+        let verifiedM4B: M4BVerificationReport?
+        if format == .m4b {
+            guard let readback = try? await M4BChapterReader.inspect(url: destination),
+                  readback.chapters.map(\.title) == titles else { return nil }
+            verifiedM4B = readback
+            duration = readback.durationSeconds
+        } else {
+            guard let seconds = await BookExporter.inspectExistingDurationSeconds(at: destination) else { return nil }
+            verifiedM4B = nil
+            duration = seconds
+        }
+        let expected = timeline.totalDurationSeconds
+        guard duration.isFinite, duration > 0, abs(duration - expected) <= max(0.5, expected * 0.02) else { return nil }
+        return (dryHashes, verifiedM4B)
+    }
+
+    private static func renderFingerprint(for inspected: InspectedBook, sampleRate: Int, segmentHashes: [String],
+                                          ambientTrack: AmbientTrackSpec? = nil) -> String {
+        let config = ChapterRenderConfig(chapterID: inspected.chapters.map(\.chapter.chapterID).joined(separator: "+"),
+                                         sampleRate: sampleRate, targetRMSDBFS: -20, ambientTrack: ambientTrack)
+        return config.renderFingerprint(segmentAssetHashes: segmentHashes)
     }
 
     static func validateSoundscapeOptions(enabled: Bool, library: URL?, helper: URL?, license: String?) throws {
@@ -1093,11 +1203,9 @@ extension SonookEngine {
         }
     }
 
-    func renderBook(projectID: String, chapterSpec: String?, chapterGapMs: Int,
-                    ambientFileURL: URL? = nil, ambientGainDB: Double = -24, ambientDuckingDB: Double = -8,
-                    soundscapeEnabled: Bool, soundLibraryDirectory: URL?, sfxHelperExecutable: URL?,
-                    sfxLicenseTag: String?, allowSoftReview: Bool = false,
-                    progress: @Sendable (String) -> Void) async throws -> RenderedProduction {
+    func inspectBookForExport(projectID: String, chapterSpec: String?, ambientFileURL: URL? = nil,
+                              soundscapeEnabled: Bool, soundLibraryDirectory: URL?, sfxHelperExecutable: URL?,
+                              sfxLicenseTag: String?, allowSoftReview: Bool = false) async throws -> InspectedBook {
         try Self.validateSoundscapeOptions(enabled: soundscapeEnabled, library: soundLibraryDirectory,
                                            helper: sfxHelperExecutable, license: sfxLicenseTag)
         guard !soundscapeEnabled || ambientFileURL == nil else {
@@ -1117,6 +1225,13 @@ extension SonookEngine {
             }
         }
 
+        return inspected
+    }
+
+    func renderBook(projectID: String, inspected: InspectedBook, chapterGapMs: Int,
+                    ambientFileURL: URL? = nil, ambientGainDB: Double = -24, ambientDuckingDB: Double = -8,
+                    soundscapeEnabled: Bool, soundLibraryDirectory: URL?, sfxHelperExecutable: URL?,
+                    sfxLicenseTag: String?, progress: @Sendable (String) -> Void) async throws -> RenderedProduction {
         var soundscapes: [(ChapterSoundscapePlan, ScriptDocument)] = []
         var chapterInputs: [ChapterAudioInput] = []
         var drySegmentHashes: [String: String] = [:]
@@ -1193,13 +1308,8 @@ extension SonookEngine {
             )
         }
 
-        let renderConfig = ChapterRenderConfig(
-            chapterID: inspected.chapters.map(\.chapter.chapterID).joined(separator: "+"),
-            sampleRate: masterSampleRate,
-            targetRMSDBFS: -20.0,
-            ambientTrack: ambientSpec
-        )
-        let renderFP = renderConfig.renderFingerprint(segmentAssetHashes: orderedHashes)
+        let renderFP = Self.renderFingerprint(for: inspected, sampleRate: masterSampleRate,
+                                              segmentHashes: orderedHashes, ambientTrack: ambientSpec)
 
         var timeline = RenderedBookTimeline(
             sampleRate: masterSampleRate,
@@ -1217,10 +1327,7 @@ extension SonookEngine {
             finalPCM = render.samples
             timeline = render.timeline
         }
-        let audioMode: ExportAudioMode = soundscapeEnabled ? .soundscape : (ambientSpec != nil ? .ambient : .dry)
-
-        return RenderedProduction(chapters: inspected.chapters, totalChapterCount: inspected.totalChapterCount,
-                                  samples: finalPCM, timeline: timeline, audioMode: audioMode,
+        return RenderedProduction(samples: finalPCM, timeline: timeline,
                                   ambientAssetID: ambientAssetID, drySegmentHashes: drySegmentHashes)
     }
 

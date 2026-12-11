@@ -44,11 +44,51 @@ public struct AmbientTrackSpec: Codable, Equatable, Sendable {
     }
 }
 
+public enum GuidedProductionPhase: String, Codable, Sendable {
+    case preparing, audition, recording, complete
+}
+
+public enum DubbingEngine: String, Codable, Sendable {
+    case vox, breeze
+}
+
+public enum DubbingMode: String, Codable, CaseIterable, Sendable {
+    case smart, quality, balanced, speed
+
+    public func engine(for segment: ScriptSegment) -> DubbingEngine {
+        switch self {
+        case .quality: return .breeze
+        case .speed: return .vox
+        case .balanced: return segment.speakerID == "char_narrator" ? .vox : .breeze
+        case .smart: return segment.speakerID == "char_narrator" ? .vox : segment.direction.dubbingEngine ?? .vox
+        }
+    }
+}
+
+public struct GuidedProduction: Codable, Equatable, Sendable {
+    private var version = SchemaVersion.v1
+    public var schemaVersion: Int { version.rawValue }
+    public var phase: GuidedProductionPhase = .preparing
+    public var completedChapterIDs: [String] = []
+    public let format: ExportFormat
+    /// Absent in books created before per-line routing.
+    public let dubbingMode: DubbingMode?
+    public init(format: ExportFormat, dubbingMode: DubbingMode? = nil) {
+        self.format = format
+        self.dubbingMode = dubbingMode
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case version = "schema_version", phase, format, dubbingMode = "dubbing_mode", completedChapterIDs = "completed_chapter_ids"
+    }
+}
+
 public struct ProductionOptions: Codable, Equatable, Sendable {
     private var version = SchemaVersion.v1
     public var schemaVersion: Int { version.rawValue }
     public var ambientAudioEnabled: Bool
     public var ambientTrack: AmbientTrackSpec?
+    public var guidedProduction: GuidedProduction?
     public var preferredLLMModelID: String?
     public var preferredAuditionTTSModelID: String?
     public var preferredMainTTSModelID: String?
@@ -72,6 +112,7 @@ public struct ProductionOptions: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case version = "schema_version"
+        case guidedProduction = "guided_production"
         case ambientAudioEnabled = "ambient_audio_enabled"
         case ambientTrack = "ambient_track"
         case preferredLLMModelID = "preferred_llm_model_id"
@@ -83,12 +124,19 @@ public struct ProductionOptions: Codable, Equatable, Sendable {
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         _ = try c.decodeIfPresent(SchemaVersion.self, forKey: .version) ?? .v1
+        self.guidedProduction = try c.decodeIfPresent(GuidedProduction.self, forKey: .guidedProduction)
         self.ambientAudioEnabled = try c.decodeIfPresent(Bool.self, forKey: .ambientAudioEnabled) ?? false
         self.ambientTrack = try c.decodeIfPresent(AmbientTrackSpec.self, forKey: .ambientTrack)
         self.preferredLLMModelID = try c.decodeIfPresent(String.self, forKey: .preferredLLMModelID)
         self.preferredAuditionTTSModelID = try c.decodeIfPresent(String.self, forKey: .preferredAuditionTTSModelID)
         self.preferredMainTTSModelID = try c.decodeIfPresent(String.self, forKey: .preferredMainTTSModelID)
         self.preferredASRModelID = try c.decodeIfPresent(String.self, forKey: .preferredASRModelID)
+    }
+}
+
+extension ProductionOptions {
+    public func speechModelID(for segment: ScriptSegment) -> String? {
+        guidedProduction?.dubbingMode?.engine(for: segment) == .breeze ? preferredAuditionTTSModelID : preferredMainTTSModelID
     }
 }
 

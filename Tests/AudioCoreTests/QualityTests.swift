@@ -109,6 +109,32 @@ import Testing
         #expect(mixed.cer == 3.0 / 6 && mixed.substitutions == 2 && mixed.insertions == 1)
     }
 
+    @Test(arguments: [
+        ("玉京旧印", "遇金就硬。"),
+        ("水磨沉息", "水魔晨曦。"),
+        ("（第三卷《东海蜃市》· 终）", "第三卷《东海盛世》中。"),
+        ("借位三境、借位四境", "戒位三静，戒位四静。"),
+        ("引松烟，续古契。", "饮松烟，续骨气。"),
+        ("第四十八章 史馆清辞", "第四十八章：食管青瓷。"),
+        ("（第六卷《归墟新录》· 终）", "第六卷《归虚心录》中。")
+    ])
+    func homophoneTranscriptsMatch(reference: String, hypothesis: String) {
+        #expect(ChineseHomophoneMatcher.syllableCER(reference: reference, hypothesis: hypothesis) == 0)
+    }
+
+    @Test func syllableCERCountsMisreadsAndMissingSpeech() {
+        let cer = ChineseHomophoneMatcher.syllableCER(reference:hypothesis:)
+        #expect(cer("玉京旧印", "春风吹过。") > 0.5)
+        #expect(cer("玉京旧印", "") == 1)
+        #expect(cer("", "春风") == 1)
+        #expect(cer("！", "") == 0)
+        #expect(cer("Ａ12章", "a十二章") == 0)
+        #expect(cer("AB", "AC") == 0.5)
+        #expect(cer("早仓散", "找昌闪") == 0)
+        #expect(cer("玉京旧印", "遇金印") == 0.25)
+        #expect(cer("玉", "遇金就硬") == 3)
+    }
+
     let exact = ChineseCERCalculator.calculate(reference: "铃", hypothesis: "铃")
 
     @Test func pcmLevelsAndSilenceRunsHaveKnownValues() {

@@ -22,7 +22,7 @@ extension SonookEngine {
         let catalog = try await store.loadCatalog(projectID: projectID)
         let namesByID = Dictionary(uniqueKeysWithValues: (catalog?.cards ?? []).map { ($0.characterID, $0.canonicalName) })
 
-        let (auditsByAssetID, latestAuditsBySegID) = try await loadQualityAudits(projectID: projectID)
+        let (auditsByAssetID, latestAuditsBySegID) = try await store.loadQualityAudits(projectID: projectID, chapterID: selectedChapters.count == 1 ? selectedChapters[0].chapterID : nil)
         var items: [ReviewQueueItem] = []
 
         for ch in selectedChapters {
@@ -212,11 +212,6 @@ extension SonookEngine {
         }
 
         let selectedChapters = try selectedProductionChapters(projectID: projectID, spec: chapterSpec)
-        let mainEntry = try await resolveModelEntry(
-            explicitID: mainTTSModelID ?? project.options.preferredMainTTSModelID,
-            kind: .tts,
-            preferProviderContaining: "voxcpm2"
-        )
         let asrEntry = try await resolveModelEntry(
             explicitID: asrModelID ?? project.options.preferredASRModelID,
             kind: .asr
@@ -233,7 +228,7 @@ extension SonookEngine {
         var details: [RepairSegmentSummary] = []
 
         for round in 1...policy.maxRepairRounds {
-            let (auditsByAssetID, latestAuditsBySegID) = try await loadQualityAudits(projectID: projectID)
+            let (auditsByAssetID, latestAuditsBySegID) = try await store.loadQualityAudits(projectID: projectID, chapterID: selectedChapters.count == 1 ? selectedChapters[0].chapterID : nil)
             struct Target {
                 let chapter: ChapterRecord
                 let segment: ScriptSegment
@@ -257,7 +252,7 @@ extension SonookEngine {
 
             roundsExecuted += 1
             let repairSeed = policy.seed(forBaseSeed: baseSeed, round: round)
-            progress("[ReviewRetry] Round \(round)/\(policy.maxRepairRounds) (seed=\(repairSeed)): synthesizing \(targets.count) segment(s) with \(mainEntry.modelID)...")
+            progress("[ReviewRetry] Round \(round)/\(policy.maxRepairRounds) (seed=\(repairSeed)): synthesizing \(targets.count) segment(s)...")
 
             await runtime.unloadAllIdle()
             struct Candidate {
@@ -268,8 +263,11 @@ extension SonookEngine {
             }
             var candidates: [Candidate] = []
             for target in targets {
+                let mainEntry = try await resolveModelEntry(explicitID: mainTTSModelID ?? project.options.speechModelID(for: target.segment),
+                    kind: .tts, preferProviderContaining: "voxcpm2")
+                try Task.checkCancellation()
                 var verifiedAnchorPath: String?
-                if mainEntry.providerID == MLXVoxCPM2Provider.providerIdentifier {
+                if SpeechRequestBuilder.requiresVoiceReference(mainEntry.providerID) {
                     let (_, anchorURL) = try await ModelResourceManager.resolveVerifiedTimbreAnchorURL(for: target.card, artifactStore: store)
                     verifiedAnchorPath = anchorURL.path
                 }
@@ -312,11 +310,12 @@ extension SonookEngine {
                         inputFingerprint: synthFP
                     )
                 )
+                if let peak = await runtime.measuredPeakBytes(for: mainEntry.modelID) {
+                    try? await store.updateMeasuredPeakBytes(modelID: mainEntry.modelID, peakBytes: peak)
+                }
                 candidates.append(Candidate(target: target, asset: asset, samples: audio.pcmSamples, sampleRate: audio.sampleRate))
             }
-            if let peak = await runtime.measuredPeakBytes(for: mainEntry.modelID) {
-                try? await store.updateMeasuredPeakBytes(modelID: mainEntry.modelID, peakBytes: peak)
-            }
+
 
             var narratorAnchorPitchHz: Double?
             if let anchor = catalog.resolveCharacter(namedOrAliased: "char_narrator")?.timbreAnchor,
@@ -328,6 +327,7 @@ extension SonookEngine {
             await runtime.unloadAllIdle()
             progress("[ReviewRetry] Round \(round): verifying \(candidates.count) candidate(s) with \(asrEntry.modelID)...")
             for candidate in candidates {
+                try Task.checkCancellation()
                 totalAttempted += 1
                 let integrity = AudioIntegrityChecker.analyze(pcmSamples: candidate.samples, sampleRate: candidate.sampleRate)
                 let transcript = try await runtime.withASRLease(entry: asrEntry, priority: .interactive) { provider in
@@ -450,6 +450,8 @@ extension SonookEngine {
             }
         }
 
+        let breeze = try await referenceEntryForRouting(project.options)
+        let mode = project.options.guidedProduction?.dubbingMode
         return try await CacheInvalidationPlanner.plan(
             projectID: projectID,
             chapters: selectedChapters,
@@ -458,6 +460,7 @@ extension SonookEngine {
             providerID: mainEntry.providerID,
             modelID: mainEntry.modelID,
             modelRevision: mainEntry.revision,
+            routedModel: { segment in mainTTSModelID == nil && mode?.engine(for: segment) == .breeze ? breeze : nil },
             store: store
         )
     }
@@ -469,15 +472,21 @@ extension SonookEngine {
         return try await store.chapterMemoriesUpTo(projectID: projectID, maxChapterNumber: maxChapterNumber ?? Int.max)
     }
 
+}
+
+extension ArtifactStoreProtocol {
     func loadQualityAudits(projectID: String, chapterID: String? = nil) async throws -> (byAssetID: [String: SegmentQualityAudit], bySegmentID: [String: SegmentQualityAudit]) {
-        let reportAssets = try await store.listAssets(projectID: projectID, kind: .qualityReport)
-            .sorted { $0.createdAtISO8601 < $1.createdAtISO8601 }
+        let reportAssets: [AssetRecord]
+        if let chapterID {
+            reportAssets = try await qualityReportAssets(projectID: projectID, chapterID: chapterID)
+        } else {
+            reportAssets = try await listAssets(projectID: projectID, kind: .qualityReport)
+        }
         var byAsset: [String: SegmentQualityAudit] = [:]
         var bySeg: [String: SegmentQualityAudit] = [:]
         let decoder = JSONDecoder()
-        for asset in reportAssets {
-            if let chapterID, let recordedChapter = asset.provenance.chapterID, chapterID != recordedChapter { continue }
-            if let data = try? await store.readVerifiedData(for: asset.assetID),
+        for asset in reportAssets.sorted(by: { $0.createdAtISO8601 < $1.createdAtISO8601 }) {
+            if let data = try? await readVerifiedData(for: asset.assetID),
                let audit = try? decoder.decode(SegmentQualityAudit.self, from: data) {
                 byAsset[audit.wavAssetID] = audit
                 bySeg[audit.segmentID] = audit

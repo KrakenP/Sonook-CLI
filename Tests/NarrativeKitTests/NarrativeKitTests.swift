@@ -10,17 +10,25 @@ actor RecordingLLM: LLMProvider {
     private(set) var requests = [(prompt: String, parameters: [String: String])]()
     let profile: String
     let attribution: String
+    var subsequentAttributions: [String]
+    private var attributionCount = 0
 
-    init(_ profile: String, attribution: String = #"{"attributions":[]}"#) {
+    init(_ profile: String, attribution: String = #"{"attributions":[]}"#, subsequent: [String] = []) {
         self.profile = profile
         self.attribution = attribution
+        self.subsequentAttributions = subsequent
     }
 
     func load() { isLoaded = true }
     func unload() { isLoaded = false }
     func generateAccepted(prompt: String, parameters: AcceptedParameters) -> LLMResponse {
         requests.append((prompt, parameters.values))
-        let json = prompt.contains("coreference_notes") ? profile : attribution
+        let json: String
+        if prompt.contains("coreference_notes") { json = profile }
+        else {
+            json = subsequentAttributions.indices.contains(attributionCount - 1) ? subsequentAttributions[attributionCount - 1] : attribution
+            attributionCount += 1
+        }
         let fence = String(repeating: "`", count: 3)
         return .init(text: "结果\n\(fence)json\n\(json)\n\(fence)", metrics: .init(providerID: "test", modelID: "fake",
                                                                                 modelRevision: "1", inferenceDurationMs: 1))
@@ -464,4 +472,37 @@ actor AlwaysBrokenProfileLLM: LLMProvider {
     )
     #expect(conflictOut.catalog.resolveCharacter(namedOrAliased: "黑甲校尉") != nil)
     #expect(NarrativeError.invalidModelJSON.localizedDescription.contains("重试"))
+}
+
+@Test func smartDubbingKeepsTheDirectorsChoiceAndRejectsMissingChoices() async throws {
+    let unit = NarrativeUnitInput(index: 0, segmentID: "s", sourceText: "“别走。”", spokenText: "别走。", isQuotedDialogue: true)
+    let profile = #"{"characters":[{"canonical_name":"阿七","voice_design_prompt":"清朗"}]}"#
+    let good = RecordingLLM(profile, attribution: #"{"attributions":[{"index":0,"speaker":"阿七","style_instruction":"气息一断，尾音发颤","tts":"breeze","confidence":0.99}]}"#)
+    let analysis = try await NarrativeAnalyzer.analyzeChapter(projectID: "book", chapterNumber: 1, chapterText: "阿七说：“别走。”",
+        units: [unit], existingCatalog: nil, llmProvider: good, selectDubbingEngine: true)
+    #expect(analysis.attributions.first?.dubbingEngine == .breeze)
+    let bad = RecordingLLM(profile, attribution: #"{"attributions":[{"index":0,"speaker":"阿七","style_instruction":"慢下来","confidence":1}]}"#)
+    await #expect(throws: NarrativeError.self) {
+        try await NarrativeAnalyzer.analyzeChapter(projectID: "book", chapterNumber: 1, chapterText: "阿七说：“别走。”",
+            units: [unit], existingCatalog: nil, llmProvider: bad, selectDubbingEngine: true)
+    }
+}
+
+@Test func smartDubbingRepairsOnlyMissingOrAmbiguousLinesAndSplitsFailedGroups() async throws {
+    let units = (0..<3).map { NarrativeUnitInput(index: $0, segmentID: "s\($0)",
+        sourceText: "“请进。”", spokenText: "请进。", isQuotedDialogue: true) }
+    func row(_ i: Int, _ engine: String) -> String {
+        #"{"index":\#(i),"speaker":"阿七","style_instruction":"低声","tts":"\#(engine)","confidence":1}"#
+    }
+    func payload(_ rows: [String]) -> String { #"{"attributions":[\#(rows.joined(separator: ","))]}"# }
+    let llm = RecordingLLM(#"{"characters":[{"canonical_name":"阿七","voice_design_prompt":"清朗"}]}"#,
+        attribution: payload([row(0, "breeze"), row(1, "vox"), row(1, "breeze")]),
+        subsequent: ["invalid", payload([row(1, "vox")]), payload([row(2, "breeze")])])
+    let output = try await NarrativeAnalyzer.analyzeChapter(projectID: "book", chapterNumber: 13,
+        chapterText: "阿七说：“请进。”", units: units, existingCatalog: nil, llmProvider: llm, selectDubbingEngine: true)
+    #expect(output.attributions.map(\.dubbingEngine) == [.breeze, .vox, .breeze])
+    let prompts = await llm.requests.map(\.prompt)
+    #expect(prompts.count == 5)
+    #expect(prompts[2].contains("（共 2 条）：1,2") && prompts[2].contains("[0] [对白·仅上下文]"))
+    #expect(prompts[3].contains("（共 1 条）：1") && prompts[4].contains("（共 1 条）：2"))
 }

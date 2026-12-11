@@ -79,6 +79,8 @@ public struct RenderedBookTimeline: Codable, Equatable, Sendable {
     public let renderFingerprint: String
     public let chapters: [ChapterMarker]
     public let entries: [BookTimelineEntry]
+    // Several formats can share a sidecar. Each entry identifies an encoding of this exact timeline.
+    package var exportedFiles: [String: ExportedAudioFile]?
 
     public init(
         schemaVersion: Int = AudioCoreInfo.currentSchemaVersion,
@@ -109,6 +111,29 @@ public struct RenderedBookTimeline: Codable, Equatable, Sendable {
         case renderFingerprint = "render_fingerprint"
         case chapters
         case entries
+        case exportedFiles = "exported_files"
+    }
+}
+
+package struct ExportedAudioFile: Codable, Equatable, Sendable {
+    let metadata: BookExportMetadata?
+    let fileNumber: UInt64
+    let byteCount: Int64
+
+    package init?(at url: URL, format: ExportFormat, metadata: BookExportMetadata) {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              let number = attrs[.systemFileNumber] as? NSNumber,
+              let size = attrs[.size] as? NSNumber, size.int64Value > 0 else { return nil }
+        self.metadata = format == .m4b ? metadata : nil
+        fileNumber = number.uint64Value
+        byteCount = size.int64Value
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case metadata
+        case fileNumber = "file_number"
+        case byteCount = "byte_count"
     }
 }
 

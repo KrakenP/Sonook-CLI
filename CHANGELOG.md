@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased — Guided audiobook production
+
+- The Mac workflow prepares a cast from the manuscript, saves the approved voices and makes each completed chapter playable. Books retain their selected models when resumed.
+- Smart dubbing uses Qwen4 for direction, Breeze for voice references and expressive lines, and VoxCPM2 for narration and ordinary dialogue. Compatible VoxCPM2 requests run in batches. The Qwen4 greedy path verifies speculative tokens with the original model.
+- A malformed or incomplete director response now retries the affected dialogue while retaining valid lines. A reproduction of the chapter 13 interruption completed analysis of chapters 13–15 after the fix.
+- On a plugged-in M5 Max with 64 GB, ten chapters took 40 min 21 s, down from 49 min 56 s with the interruption fix alone. The first chapter was ready 38.5 s earlier. [Test conditions and results](docs/adr/0008-guided-book-production.md)
+- The CLI exports chapters individually by default. Use `--single-file` for one combined export or `--merge-volume` to group by volume. Existing workspaces remain readable.
+
 ## 1.1.2 — Faster Local LLM Analysis, Accelerated VoxCPM2 TTS & Background Activity Guard
 
 This patch release substantially accelerates both local LLM chapter analysis and local VoxCPM2 48 kHz speech synthesis on Apple Silicon while preserving synthesis accuracy, and adds macOS activity assertions so long-running inference stays at full speed in the background.

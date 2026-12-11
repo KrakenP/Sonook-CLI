@@ -235,7 +235,7 @@ public actor WorkflowEngine {
         case .failure(NodeExecutionError.permanent(let detail)), .failure(NodeExecutionError.unsupportedCapability(let detail)):
             status = .failed
             message = detail
-        case .failure(NodeExecutionError.cancelled), .failure(is CancellationError):
+        case .failure(NodeExecutionError.cancelled), .failure(ProviderCapabilityError.cancelled), .failure(is CancellationError):
             if Task.isCancelled { _ = try await store.requestCancel(jobID: job.jobID, now: now) }
             status = try await snapshot(job.jobID).job.cancelRequested ? .cancelled : .paused
         case .failure:

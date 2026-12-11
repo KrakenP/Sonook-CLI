@@ -92,11 +92,22 @@ extension SQLiteWorkspaceStore {
     }
 
     public func listAssets(projectID: String, kind: AssetKind?) async throws -> [AssetRecord] {
-        let all = try db.query("SELECT document FROM assets WHERE project_id=? ORDER BY asset_id", [projectID]) {
+        if let kind {
+            return try db.query("""
+                SELECT document FROM assets WHERE project_id=? AND json_extract(document,'$.kind')=? ORDER BY asset_id
+                """, [projectID, kind.rawValue]) { try $0.document(AssetRecord.self) }
+        }
+        return try db.query("SELECT document FROM assets WHERE project_id=? ORDER BY asset_id", [projectID]) {
             try $0.document(AssetRecord.self)
         }
-        guard let kind else { return all }
-        return all.filter { $0.kind == kind }
+    }
+
+    public func qualityReportAssets(projectID: String, chapterID: String) async throws -> [AssetRecord] {
+        try db.query("""
+            SELECT document FROM assets WHERE project_id=? AND json_extract(document,'$.kind')=?
+              AND (json_extract(document,'$.provenance.chapter_id')=? OR json_extract(document,'$.provenance.chapter_id') IS NULL)
+            ORDER BY asset_id
+            """, [projectID, AssetKind.qualityReport.rawValue, chapterID]) { try $0.document(AssetRecord.self) }
     }
 
     private func readAsset(_ id: String) throws -> AssetRecord? {

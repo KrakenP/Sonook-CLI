@@ -4,6 +4,7 @@ public struct VoiceAuditionPreview: Codable, Equatable, Sendable {
     public let projectID: String
     public let characterID: String
     public let previewAssetID: String
+    public var readingSamplePath: String?
     public let previewFilePath: String
     public let fileSHA256: String
     public let voiceDesignPrompt: String
@@ -33,6 +34,7 @@ public struct VoiceAuditionPreview: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case version = "schema_version", projectID = "project_id", characterID = "character_id"
+        case readingSamplePath = "reading_sample_path"
         case previewAssetID = "preview_asset_id", previewFilePath = "preview_file_path", fileSHA256 = "file_sha256"
         case voiceDesignPrompt = "voice_design_prompt", auditionText = "audition_text", sampleRate = "sample_rate"
         case durationSeconds = "duration_seconds", providerID = "provider_id", modelID = "model_id", seed

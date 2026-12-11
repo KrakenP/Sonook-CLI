@@ -21,6 +21,12 @@ if grep -rnE '^\s*import\s+(SwiftUI|AppKit|UIKit|CarPlay)\b' Sources 2>/dev/null
     exit 1
 fi
 
+# Keep AVFoundation behind the audio rendering API.
+if grep -rnE --exclude-dir=AudioRenderKit '^[[:space:]]*import[[:space:]]+AVFoundation([[:space:].]|$)' Sources; then
+    echo "ERROR: Move AVFoundation code into AudioRenderKit and call it through the audio API." >&2
+    exit 1
+fi
+
 # Redline 1 & 2: AudioCore must not depend on concrete model frameworks, storage, or networking
 if grep -rnE '^\s*import\s+(MLX|MLXLLM|MLXVLM|MLXLMCommon|MLXAudioCore|MLXAudioTTS|MLXAudioSTT|GRDB|SQLite3|Vapor|NIO|Network)\b' Sources/AudioCore 2>/dev/null; then
     echo "ERROR: Architecture Redline #1/#2 violated — AudioCore must remain framework- and provider-agnostic." >&2

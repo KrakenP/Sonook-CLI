@@ -39,10 +39,13 @@ extension SonookEngine {
         progress: @escaping @Sendable (String) -> Void = { _ in }
     ) async throws -> PublishAudioPackReport {
         guard let project = try await store.project(id: projectID) else { throw EngineSDKError.projectNotFound(projectID) }
-        let render = try await renderBook(projectID: projectID, chapterSpec: chapterSpec, chapterGapMs: 0,
+        let inspected = try await inspectBookForExport(projectID: projectID, chapterSpec: chapterSpec,
+            soundscapeEnabled: soundscapeEnabled, soundLibraryDirectory: soundLibraryDirectory,
+            sfxHelperExecutable: sfxHelperExecutable, sfxLicenseTag: sfxLicenseTag)
+        let render = try await renderBook(projectID: projectID, inspected: inspected, chapterGapMs: 0,
             soundscapeEnabled: soundscapeEnabled, soundLibraryDirectory: soundLibraryDirectory,
             sfxHelperExecutable: sfxHelperExecutable, sfxLicenseTag: sfxLicenseTag, progress: progress)
-        let inputs = zip(render.chapters, render.timeline.chapters).map { chapter, marker in
+        let inputs = zip(inspected.chapters, render.timeline.chapters).map { chapter, marker in
             AudioPackChapterInput(chapter: chapter.chapter, script: chapter.script,
                 samples: Array(render.samples[Int(marker.startFrame)..<Int(marker.endFrameExclusive)]),
                 sampleRate: render.timeline.sampleRate)
@@ -82,7 +85,7 @@ extension SonookEngine {
         try Task.checkCancellation()
         progress("[Publish] Writing and verifying release v\(version)...")
         let written = try AudioPackWriter.write(to: managed, projectID: projectID, releaseID: UUID().uuidString,
-            releaseVersion: version, productionMode: mode, audioMode: render.audioMode, metadata: metadata,
+            releaseVersion: version, productionMode: mode, audioMode: soundscapeEnabled ? .soundscape : .dry, metadata: metadata,
             chapters: inputs, timeline: render.timeline, characters: cast, references: references)
         let release = PublishedReleaseRecord(releaseID: written.releaseID, projectID: projectID, releaseVersion: version,
             title: written.title, packRelativePath: path, manifestSHA256: written.manifestSHA256,

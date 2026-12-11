@@ -77,8 +77,18 @@ import Testing
         #expect(seg.segmentAudioPath == path.path)
         try FileManager.default.removeItem(at: path)
         try await engine.store.saveCatalog(.init(projectID: id))
-        let preferred = try await engine.loadReaderChapter(projectID: id, chapterID: chapter.chapterID, preferredAudioURL: wrong)
-        #expect(preferred.audioFilePath == wrong.path && preferred.audioDurationSeconds == 2)
+        let matched = try await engine.loadReaderChapter(projectID: id, chapterID: chapter.chapterID, preferredAudioURL: wrong)
+        #expect(matched.audioFilePath == audio.path && matched.timelinePath == exported.timelinePath)
+        // An explicitly preferred take for this chapter may carry timings for an earlier script.
+        let alternate = RenderedBookTimeline(sampleRate: 48_000, totalFrames: 96_000, totalDurationSeconds: 2,
+            ambientMixed: false, renderFingerprint: "alternate", chapters: [], entries: [
+                .init(chapterID: chapter.chapterID, segmentID: "earlier", speakerID: "c", sourceSpan: span,
+                      startFrame: 0, endFrameExclusive: 96_000, startSeconds: 0, endSeconds: 2, pauseAfterMs: 0)])
+        let alternateAudio = root.appendingPathComponent("alternate.m4b")
+        try Data().write(to: alternateAudio)
+        try JSONEncoder().encode(alternate).write(to: alternateAudio.deletingPathExtension().appendingPathExtension("timeline.json"))
+        let preferred = try await engine.loadReaderChapter(projectID: id, chapterID: chapter.chapterID, preferredAudioURL: alternateAudio)
+        #expect(preferred.audioFilePath == alternateAudio.path && preferred.audioDurationSeconds == 2)
         let missing = try #require(preferred.segments.first)
         #expect(missing.speakerName == "c" && missing.segmentAudioPath == nil && missing.startSeconds == nil)
         try FileManager.default.removeItem(atPath: exported.timelinePath)

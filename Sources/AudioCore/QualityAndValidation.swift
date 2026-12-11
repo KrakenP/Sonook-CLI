@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 
 public enum SourceCoverageIssue: Equatable, Sendable {
@@ -272,8 +273,8 @@ public enum ChineseCERCalculator: Sendable {
         return hyp.startIndex + split
     }
 
-    private static func distances<R: Collection, H: Collection>(_ ref: R, _ hyp: H) -> [Int]
-        where R.Element == Character, H.Element == Character {
+    fileprivate static func distances<R: Collection, H: Collection>(_ ref: R, _ hyp: H) -> [Int]
+        where R.Element: Equatable, R.Element == H.Element {
         var row = Array(0...hyp.count)
         for r in ref {
             var diagonal = row[0]
@@ -285,6 +286,41 @@ public enum ChineseCERCalculator: Sendable {
             }
         }
         return row
+    }
+}
+
+public enum ChineseHomophoneMatcher: Sendable {
+    /// Edit rate over toneless Mandarin syllables, with common nasal and retroflex variants folded.
+    public static func syllableCER(reference: String, hypothesis: String) -> Double {
+        let ref = tokens(reference)
+        let hyp = tokens(hypothesis)
+        guard !ref.isEmpty else { return hyp.isEmpty ? 0 : 1 }
+        guard !hyp.isEmpty else { return 1 }
+        let distances = ChineseCERCalculator.distances(ref, hyp)
+        return Double(distances[hyp.count]) / Double(ref.count)
+    }
+
+    private static func tokens(_ text: String) -> [String] {
+        ChineseCERCalculator.normalize(text, normalizeNumerals: true).unicodeScalars.compactMap { scalar in
+            switch scalar.value {
+            case 0x3400...0x4DBF, 0x4E00...0x9FFF:
+                guard let latin = String(scalar).applyingTransform(.toLatin, reverse: false)?
+                    .applyingTransform(.stripDiacritics, reverse: false) else { return nil }
+                var syllable = latin.lowercased().filter { $0.isASCII && $0.isLetter }
+                guard !syllable.isEmpty else { return nil }
+                if syllable.hasSuffix("ing") || syllable.hasSuffix("eng") || syllable.hasSuffix("ang") {
+                    syllable.removeLast()
+                }
+                if syllable.hasPrefix("zh") || syllable.hasPrefix("ch") || syllable.hasPrefix("sh") {
+                    syllable.remove(at: syllable.index(after: syllable.startIndex))
+                }
+                return syllable
+            case 48...57, 97...122:
+                return String(scalar) // normalize has already lowercased ASCII.
+            default:
+                return nil
+            }
+        }
     }
 }
 
@@ -343,35 +379,35 @@ public enum AudioIntegrityChecker: Sendable {
         let win = max(64, Int(0.04 * dsr))
         let minLag = max(1, Int(dsr / 320.0))
         let maxLag = max(minLag + 1, Int(dsr / 70.0))
-        var decimated: [Float] = []
+        var decimated: [Double] = []
         decimated.reserveCapacity(pcmSamples.count / decimation + 1)
         var idx = 0
         while idx < pcmSamples.count {
-            decimated.append(pcmSamples[idx])
+            decimated.append(Double(pcmSamples[idx]))
             idx += decimation
         }
         guard decimated.count > win + maxLag else { return nil }
 
+        var correlations = [Double](repeating: 0, count: maxLag - minLag)
         var f0s: [Double] = []
         var start = 0
         while start + win + maxLag < decimated.count {
             var energy = 0.0
             for i in 0..<win {
-                let v = Double(decimated[start + i])
+                let v = decimated[start + i]
                 energy += v * v
             }
             if energy >= 0.0004 * Double(win) {
                 var bestCorr = 0.0
                 var bestLag = 0
-                for lag in minLag..<maxLag {
-                    var sum = 0.0
-                    for i in 0..<win {
-                        sum += Double(decimated[start + i]) * Double(decimated[start + i + lag])
-                    }
-                    if sum > bestCorr {
-                        bestCorr = sum
-                        bestLag = lag
-                    }
+                decimated.withUnsafeBufferPointer { samples in
+                    let window = samples.baseAddress!.advanced(by: start)
+                    vDSP_convD(window + minLag, 1, window, 1, &correlations, 1,
+                               vDSP_Length(maxLag - minLag), vDSP_Length(win))
+                }
+                for (offset, correlation) in correlations.enumerated() where correlation > bestCorr {
+                    bestCorr = correlation
+                    bestLag = minLag + offset
                 }
                 if bestLag > 0 && bestCorr / (energy + 1e-9) > 0.45 {
                     f0s.append(dsr / Double(bestLag))

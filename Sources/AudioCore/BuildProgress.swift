@@ -24,17 +24,19 @@ public struct BuildProgressEvent: Codable, Equatable, Sendable {
     private var version = SchemaVersion.v1
     public var schemaVersion: Int { version.rawValue }
     public let stage: BuildProgressStage
+    public let chapterID: String?
     public let subphase: String?
     public let completed: Int?
     public let total: Int?
     public let message: String
 
     enum CodingKeys: String, CodingKey {
-        case version = "schema_version", stage, subphase, completed, total, message
+        case version = "schema_version", chapterID = "chapter_id", stage, subphase, completed, total, message
     }
 
-    public init(stage: BuildProgressStage, subphase: String? = nil, completed: Int? = nil,
+    public init(stage: BuildProgressStage, chapterID: String? = nil, subphase: String? = nil, completed: Int? = nil,
                 total: Int? = nil, message: String) {
+        self.chapterID = chapterID
         self.stage = stage
         self.subphase = subphase
         self.completed = completed

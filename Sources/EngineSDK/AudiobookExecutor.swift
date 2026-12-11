@@ -27,6 +27,17 @@ public actor AudiobookMLXNodeExecutor: NodeExecutorProtocol {
     }
     private var ttsProgress: SegmentProgress
     private var asrProgress: SegmentProgress
+    private struct RenderedLine {
+        let jobID: String
+        let round: Int?
+        let fingerprint: String
+        let request: SpeechRequest
+        let audio: SynthesizedAudio
+    }
+    private static let maximumBatchWidth = 8
+    private static let lookahead = 16
+    private let freshTTSSegments: Set<String>
+    private var renderedLines: [String: RenderedLine] = [:]
     private var executedThisSession: Int = 0
     private var cachedAnchorPitchHz: [String: Double] = [:]
 
@@ -50,6 +61,13 @@ public actor AudiobookMLXNodeExecutor: NodeExecutorProtocol {
         self.ignoreStopHook = ignoreStopHook
         self.stderrLog = stderrLog
         self.onEvent = onEvent
+        freshTTSSegments = Set(nodes.compactMap { node in
+            guard node.kind == "mlx_book_tts_segment", node.attemptCount == 0,
+                  node.status == .ready || node.status == .pending,
+                  let data = try? JSONSerialization.jsonObject(with: Data(node.payloadJSON.utf8)) as? [String: Any]
+            else { return nil }
+            return data["segment_id"] as? String
+        })
         let countedNodes = onEvent == nil ? [] : nodes
         ttsProgress = SegmentProgress(nodes: countedNodes, kind: "mlx_book_tts_segment")
         asrProgress = SegmentProgress(nodes: countedNodes, kind: "mlx_book_asr_segment")
@@ -91,6 +109,7 @@ public actor AudiobookMLXNodeExecutor: NodeExecutorProtocol {
                 emitSegment(asrProgress, message: "完成")
             }
         case "mlx_stage_barrier":
+            renderedLines.removeAll()
             await runtime.unloadAllIdle()
             outcome = .completed(outputAssetID: nil, outputPayloadJSON: "{\"barrier\":\"passed\"}")
         case "mlx_book_auto_repair_round":
@@ -141,7 +160,7 @@ public actor AudiobookMLXNodeExecutor: NodeExecutorProtocol {
                 continue
             }
 
-            let (req, auditionText, designPrompt) = SpeechRequestBuilder.buildAuditionRequest(for: card, seed: cfg.seed)
+            let (req, auditionText, designPrompt) = SpeechRequestBuilder.buildAuditionRequest(for: card, providerID: vdEntry.providerID, seed: cfg.seed)
             stderrLog("[DAG][\(node.nodeID)] Auditioning \(card.characterID) (\(card.canonicalName)) via \(vdEntry.modelID)...")
             let audio = try await runtime.withTTSLease(entry: vdEntry, priority: node.priority) { provider in
                 try await provider.synthesize(req)
@@ -205,7 +224,7 @@ public actor AudiobookMLXNodeExecutor: NodeExecutorProtocol {
             throw NodeExecutionError.permanent("Unknown speaker \(seg.speakerID) for segment \(segmentID)")
         }
 
-        let mainEntry = try await requireModel(id: cfg.mainTTSModelID, kind: .tts)
+        let mainEntry = try await requireModel(id: cfg.speechModelID(for: seg), kind: .tts)
         let chapterNum = cfg.chapterNumbersByID[chapterID] ?? 1
 
         let synthFP = card.synthesisFingerprint(
@@ -263,7 +282,7 @@ public actor AudiobookMLXNodeExecutor: NodeExecutorProtocol {
         }
 
         var verifiedAnchorPath: String?
-        if mainEntry.providerID == MLXVoxCPM2Provider.providerIdentifier {
+        if SpeechRequestBuilder.requiresVoiceReference(mainEntry.providerID) {
             let (_, anchorURL) = try await ModelResourceManager.resolveVerifiedTimbreAnchorURL(for: card, artifactStore: store)
             verifiedAnchorPath = anchorURL.path
         }
@@ -283,9 +302,10 @@ public actor AudiobookMLXNodeExecutor: NodeExecutorProtocol {
             throw NodeExecutionError.unsupportedCapability(error.localizedDescription)
         }
 
-        let audio = try await runtime.withTTSLease(entry: mainEntry, priority: node.priority) { provider in
-            try await provider.synthesize(speechReq)
-        }
+        let following = scriptDoc.segments.dropFirst(segIdx + 1).prefix(Self.lookahead - 1)
+        let audio = try await renderBookLine(seg, request: speechReq, fingerprint: synthFP, following: Array(following),
+            card: card, chapterNumber: chapterNum, anchorPath: verifiedAnchorPath, seed: attemptSeed,
+            entry: mainEntry, config: cfg, node: node)
         if let peak = await runtime.measuredPeakBytes(for: mainEntry.modelID) {
             try? await store.updateMeasuredPeakBytes(modelID: mainEntry.modelID, peakBytes: peak)
         }
@@ -325,6 +345,67 @@ public actor AudiobookMLXNodeExecutor: NodeExecutorProtocol {
         return .completed(outputAssetID: asset.assetID, outputPayloadJSON: "{\"asset_id\":\"\(asset.assetID)\",\"duration\":\(dur),\"rtf\":\(audio.metrics.rtf ?? 0)}")
     }
 
+    /// The GPU can render several compatible lines in one pass. Only the claimed
+    /// node publishes an asset. Later claims recheck the current card, reference,
+    /// model and seed before consuming a rendered line.
+    private func renderBookLine(
+        _ segment: ScriptSegment, request: SpeechRequest, fingerprint: String, following: [ScriptSegment],
+        card: CharacterVoiceCard, chapterNumber: Int, anchorPath: String?, seed: UInt64,
+        entry: ModelRegistryEntry, config: AudiobookMLXJobConfig, node: JobNodeRecord, repairRound: Int? = nil
+    ) async throws -> SynthesizedAudio {
+        if let staged = renderedLines.removeValue(forKey: segment.segmentID),
+           staged.jobID == node.jobID, staged.round == repairRound, staged.fingerprint == fingerprint,
+           staged.request.text == request.text, staged.request.parameters == request.parameters {
+            return staged.audio
+        }
+
+        let budget = await runtime.budgetBytes
+        let peak = max(entry.estimatedPeakBytes, entry.measuredPeakBytes ?? 0)
+        let width: Int
+        if peak <= budget / 3 { width = Self.maximumBatchWidth }
+        else if peak <= budget / 2 { width = 4 }
+        else { width = 1 }
+        let slots = config.stopAfterCompletedNodes == nil ? width - 1 - renderedLines.count : 0
+        let length = request.text.count
+        let offers = slots > 0 ? following.filter { next in
+            next.chapterID == segment.chapterID && next.speakerID == segment.speakerID &&
+            renderedLines[next.segmentID] == nil &&
+            config.speechModelID(for: next) == entry.modelID &&
+            !SpeechRequestBuilder.isNonVerbalPauseText(next.spokenText) &&
+            (repairRound != nil || (freshTTSSegments.contains(next.segmentID) && next.status == .pending && next.audioArtifactID == nil))
+        }.sorted { abs($0.spokenText.count - length) < abs($1.spokenText.count - length) } : []
+        let result = try await runtime.withTTSLease(entry: entry, priority: node.priority) { provider in
+            var requests = [request]
+            var selected = [ScriptSegment]()
+            if !offers.isEmpty, let batch = provider as? any BatchSpeechProvider {
+                for next in offers {
+                    let nextRequest = try SpeechRequestBuilder.buildSegmentSynthesisRequest(segment: next,
+                        card: card, chapterNumber: chapterNumber, providerID: entry.providerID,
+                        verifiedAnchorPath: anchorPath, seed: seed)
+                    guard batch.canBatch(request, with: nextRequest) else { continue }
+                    selected.append(next)
+                    requests.append(nextRequest)
+                    if selected.count == slots { break }
+                }
+                if !selected.isEmpty {
+                    let audio = try await batch.synthesizeBatch(requests)
+                    guard audio.count == requests.count else {
+                        throw NodeExecutionError.permanent("TTS batch returned a different number of utterances")
+                    }
+                    return (requests: requests, audio: audio, selected: selected)
+                }
+            }
+            return (requests: requests, audio: [try await provider.synthesize(request)], selected: selected)
+        }
+        for (index, next) in zip(result.requests.indices.dropFirst(), result.selected) {
+            let nextFingerprint = card.synthesisFingerprint(chapterIndex: chapterNumber, spokenText: next.spokenText,
+                direction: next.direction, providerID: entry.providerID, modelID: entry.modelID, modelRevision: entry.revision)
+            renderedLines[next.segmentID] = RenderedLine(jobID: node.jobID, round: repairRound, fingerprint: nextFingerprint,
+                                                         request: result.requests[index], audio: result.audio[index])
+        }
+        return result.audio[0]
+    }
+
     private func runASRSegment(
         node: JobNodeRecord,
         job: JobRecord,
@@ -358,7 +439,7 @@ public actor AudiobookMLXNodeExecutor: NodeExecutorProtocol {
         // If segment is already `needs_review` and we already have a persisted quality audit for this exact WAV asset,
         // reuse the existing audit verdict instead of reloading ASR on resume.
         if seg.status == .needsReview {
-            let (auditsByAsset, _) = try await loadQualityAudits(projectID: job.projectID)
+            let (auditsByAsset, _) = try await store.loadQualityAudits(projectID: job.projectID, chapterID: chapterID)
             if let existingAudit = auditsByAsset[wavAssetID] {
                 stderrLog("[DAG][\(node.nodeID)] Reusing existing ASR audit for needs_review segment \(seg.segmentID) (adjCER=\(String(format: "%.2f%%", existingAudit.adjustedCER * 100)))")
                 let enc = JSONEncoder()
@@ -499,7 +580,12 @@ public actor AudiobookMLXNodeExecutor: NodeExecutorProtocol {
         case .retryableFailure(let reasons):
             scriptDoc.segments[segIdx].status = .failed
             try await store.saveScript(scriptDoc, projectID: job.projectID)
-            throw NodeExecutionError.retryable("Audio integrity failure: \(reasons.map(\.rawValue).joined(separator: ","))")
+            // Rechecking this immutable WAV cannot fix it. A repair round must synthesize a new take.
+            let message = "Audio integrity failure: \(reasons.map(\.rawValue).joined(separator: ","))"
+            let action = cfg.maxRepairRounds > 0 ? "queued for auto-repair" : "auto-repair disabled"
+            stderrLog("[DAG][\(node.nodeID)] \(seg.segmentID) \(message) -> \(action)")
+            return .needsReview(outputAssetID: auditAsset.assetID, outputPayloadJSON: String(decoding: auditBytes, as: UTF8.self),
+                                reasons: reasons, message: message)
         }
     }
 
@@ -520,7 +606,7 @@ public actor AudiobookMLXNodeExecutor: NodeExecutorProtocol {
         let repairSeed = policy.seed(forBaseSeed: cfg.seed, round: round)
 
         // Index quality audits by active wavAssetID (with segmentID fallback) so rejected repair takes never shadow the active WAV's audit.
-        let (auditsByAssetID, latestAuditsBySegID) = try await loadQualityAudits(projectID: job.projectID)
+        let (auditsByAssetID, latestAuditsBySegID) = try await store.loadQualityAudits(projectID: job.projectID, chapterID: cfg.chapterIDs.count == 1 ? cfg.chapterIDs[0] : nil)
 
         struct RepairTarget {
             let chapterID: String
@@ -550,21 +636,19 @@ public actor AudiobookMLXNodeExecutor: NodeExecutorProtocol {
             }
         }
 
-        func repairProgress(completed: Int, message: String) {
-            onEvent?(.init(stage: .synthesizing, subphase: "repair", completed: completed, total: cfg.maxRepairRounds,
-                           message: "修复第 \(round)/\(cfg.maxRepairRounds) 轮 · \(targets.count) 个片段 · \(message)"))
+        func repairProgress(completed: Int, total: Int, message: String) {
+            onEvent?(.init(stage: .synthesizing, subphase: "repair", completed: completed, total: total,
+                           message: "修复第 \(round)/\(cfg.maxRepairRounds) 轮 · \(message)"))
         }
-        repairProgress(completed: round - 1, message: "开始")
         if targets.isEmpty {
-            repairProgress(completed: round, message: "无需修复")
+            repairProgress(completed: 0, total: 0, message: "无需修复")
             stderrLog("[DAG][\(node.nodeID)] Auto-repair round \(round): 0 segments need ASR repair (skipped model loads).")
             return .completed(outputAssetID: nil, outputPayloadJSON: "{\"round\":\(round),\"attempted\":0,\"repaired\":0,\"improved\":0}")
         }
 
         // Phase A: Unload ASR and synthesize ONLY failing targets in one batch with main TTS.
         await runtime.unloadAllIdle()
-        let mainEntry = try await requireModel(id: cfg.mainTTSModelID, kind: .tts)
-        stderrLog("[DAG][\(node.nodeID)] Auto-repair round \(round) (seed=\(repairSeed)): synthesizing \(targets.count) segment(s) with \(mainEntry.modelID)...")
+        stderrLog("[DAG][\(node.nodeID)] Auto-repair round \(round) (seed=\(repairSeed)): synthesizing \(targets.count) segment(s)...")
 
         struct SynthesizedCandidate {
             let target: RepairTarget
@@ -574,9 +658,12 @@ public actor AudiobookMLXNodeExecutor: NodeExecutorProtocol {
         }
 
         var candidates: [SynthesizedCandidate] = []
-        for target in targets {
+        for (index, target) in targets.enumerated() {
+            let mainEntry = try await requireModel(id: cfg.speechModelID(for: target.segment), kind: .tts)
+            try Task.checkCancellation()
+            repairProgress(completed: index, total: targets.count, message: "重新合成 \(index + 1)/\(targets.count)")
             var verifiedAnchorPath: String?
-            if mainEntry.providerID == MLXVoxCPM2Provider.providerIdentifier {
+            if SpeechRequestBuilder.requiresVoiceReference(mainEntry.providerID) {
                 let (_, anchorURL) = try await ModelResourceManager.resolveVerifiedTimbreAnchorURL(for: target.card, artifactStore: store)
                 verifiedAnchorPath = anchorURL.path
             }
@@ -596,9 +683,10 @@ public actor AudiobookMLXNodeExecutor: NodeExecutorProtocol {
                 modelID: mainEntry.modelID,
                 modelRevision: mainEntry.revision
             )
-            let audio = try await runtime.withTTSLease(entry: mainEntry, priority: node.priority) { provider in
-                try await provider.synthesize(speechReq)
-            }
+            let following = targets.dropFirst(index + 1).prefix(Self.lookahead - 1).map(\.segment)
+            let audio = try await renderBookLine(target.segment, request: speechReq, fingerprint: synthFP, following: following,
+                card: target.card, chapterNumber: target.chapterNumber, anchorPath: verifiedAnchorPath, seed: repairSeed,
+                entry: mainEntry, config: cfg, node: node, repairRound: round)
             let wavData = try PCMCodec.encodeWAVData(samples: audio.pcmSamples, sampleRate: audio.sampleRate)
             let candidateAsset = try await store.commitBytes(
                 wavData,
@@ -619,6 +707,9 @@ public actor AudiobookMLXNodeExecutor: NodeExecutorProtocol {
                     inputFingerprint: synthFP
                 )
             )
+            if let peak = await runtime.measuredPeakBytes(for: mainEntry.modelID) {
+                try? await store.updateMeasuredPeakBytes(modelID: mainEntry.modelID, peakBytes: peak)
+            }
             candidates.append(SynthesizedCandidate(
                 target: target,
                 asset: candidateAsset,
@@ -626,9 +717,7 @@ public actor AudiobookMLXNodeExecutor: NodeExecutorProtocol {
                 sampleRate: audio.sampleRate
             ))
         }
-        if let peak = await runtime.measuredPeakBytes(for: mainEntry.modelID) {
-            try? await store.updateMeasuredPeakBytes(modelID: mainEntry.modelID, peakBytes: peak)
-        }
+
 
         // Phase B: Unload TTS, load ASR once, verify all repair candidates and promote strictly better / verified takes.
         await runtime.unloadAllIdle()
@@ -638,7 +727,10 @@ public actor AudiobookMLXNodeExecutor: NodeExecutorProtocol {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
 
-        for candidate in candidates {
+        for (index, candidate) in candidates.enumerated() {
+            try Task.checkCancellation()
+            repairProgress(completed: index, total: candidates.count,
+                           message: "重新校验 \(index + 1)/\(candidates.count) · 已修好 \(verifiedCount) 个")
             let integrity = AudioIntegrityChecker.analyze(pcmSamples: candidate.samples, sampleRate: candidate.sampleRate)
             let transcript = try await runtime.withASRLease(entry: asrEntry, priority: node.priority) { provider in
                 try await provider.transcribe(ASRRequest(pcmSamples: candidate.samples, sampleRate: candidate.sampleRate, parameters: ["language": "Chinese"]))
@@ -711,7 +803,7 @@ public actor AudiobookMLXNodeExecutor: NodeExecutorProtocol {
         }
         await runtime.unloadAllIdle()
 
-        repairProgress(completed: round, message: "已修好 \(verifiedCount) 个")
+        repairProgress(completed: targets.count, total: targets.count, message: "已修好 \(verifiedCount) 个")
         return .completed(
             outputAssetID: nil,
             outputPayloadJSON: "{\"round\":\(round),\"seed\":\(repairSeed),\"attempted\":\(candidates.count),\"repaired\":\(verifiedCount),\"improved\":\(improvedCount)}"
@@ -728,21 +820,5 @@ public actor AudiobookMLXNodeExecutor: NodeExecutorProtocol {
         }
         cachedAnchorPitchHz[anchor.assetID] = f0
         return f0
-    }
-
-    private func loadQualityAudits(projectID: String) async throws -> (byAssetID: [String: SegmentQualityAudit], bySegmentID: [String: SegmentQualityAudit]) {
-        let reportAssets = try await store.listAssets(projectID: projectID, kind: .qualityReport)
-            .sorted { $0.createdAtISO8601 < $1.createdAtISO8601 }
-        var byAsset: [String: SegmentQualityAudit] = [:]
-        var bySeg: [String: SegmentQualityAudit] = [:]
-        let decoder = JSONDecoder()
-        for asset in reportAssets {
-            if let data = try? await store.readVerifiedData(for: asset.assetID),
-               let audit = try? decoder.decode(SegmentQualityAudit.self, from: data) {
-                byAsset[audit.wavAssetID] = audit
-                bySeg[audit.segmentID] = audit
-            }
-        }
-        return (byAsset, bySeg)
     }
 }
