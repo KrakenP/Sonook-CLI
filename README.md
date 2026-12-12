@@ -6,7 +6,7 @@
 
 **Sonook** turns a Chinese novel into an audiobook on your Mac. Give each character a voice, listen to a chapter, and record another take of a single line without redoing the rest of the book.
 
-[Download Sonook for Mac](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-arm64.dmg) · [Watch the demo · 38 seconds, silent with Chinese captions](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-demo.mp4) · [Mac setup guide](docs/mac/README.md)
+[Download Sonook for Mac](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-arm64.dmg) · [Watch the 38-second demo with Mandarin audio](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-demo.mp4) · [Mac setup guide](docs/mac/README.md)
 
 [![Reading and listening to a chapter in Sonook for Mac](docs/mac/screenshots/demo.gif)](docs/mac/README.md)
 

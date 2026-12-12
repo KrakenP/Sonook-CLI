@@ -8,7 +8,7 @@
 
 听澜能把中文小说做成多人有声书。导入 TXT、Markdown 或 EPUB，给角色挑好声音。第一章录完就能听，余下的章节在 Mac 上接着录。
 
-**[下载听澜 1.2.0](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-arm64.dmg)**　·　[《灯塔来信》演示 · 38 秒静音字幕版](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-demo.mp4)　·　[更新说明](https://github.com/KrakenP/Sonook-CLI/releases/tag/mac-v1.2.0)
+**[下载听澜 1.2.0](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-arm64.dmg)**　·　[听《灯塔来信》· 38 秒实机演示](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-demo.mp4)　·　[更新说明](https://github.com/KrakenP/Sonook-CLI/releases/tag/mac-v1.2.0)
 
 Apple Silicon · macOS 14 或更高版本
 

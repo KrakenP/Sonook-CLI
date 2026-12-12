@@ -6,7 +6,7 @@
 
 **听澜**能把中文小说做成多人有声书。先听听主角和旁白的声音，喜欢就接着录。哪一句读得不对，单独重录那一句就好。
 
-[下载听澜 Mac 版](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-arm64.dmg) · [《灯塔来信》演示 · 38 秒静音字幕版](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-demo.mp4) · [安装和选模型](docs/mac/README.md)
+[下载听澜 Mac 版](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-arm64.dmg) · [听《灯塔来信》· 38 秒实机演示](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-demo.mp4) · [安装和选模型](docs/mac/README.md)
 
 [![打开《灯塔来信》，点一句台词开始听](docs/mac/screenshots/demo.gif)](docs/mac/README.md)
 
