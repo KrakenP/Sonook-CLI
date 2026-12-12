@@ -4,17 +4,21 @@
 
 [![CI](https://github.com/KrakenP/Sonook-CLI/actions/workflows/ci.yml/badge.svg)](https://github.com/KrakenP/Sonook-CLI/actions/workflows/ci.yml) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) ![Apple Silicon](https://img.shields.io/badge/macOS-14%2B-black) ![Swift](https://img.shields.io/badge/Swift-6.3%2B-orange)
 
-Turn a manuscript into a cast of voices from your Mac terminal. **Sonook CLI (`sonook`)** is a local-first, Apple Silicon-native Swift command-line tool and audio engine. It follows each passage from its original text through speaker assignment, synthesis and quality review to a chaptered audiobook. If a line needs another take, you can regenerate that line and keep the rest of the recording.
+**Sonook** turns a Chinese novel into an audiobook on your Mac. Give each character a voice, listen to a chapter, and record another take of a single line without redoing the rest of the book.
 
-Prefer a desktop app? Sonook Mac has a bookshelf, per-book workspaces and a guided first launch for downloading local models. [Apple Silicon installer and illustrated setup guide](docs/mac/README.md)
+[Download Sonook for Mac](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-arm64.dmg) · [Watch the demo · 38 seconds, silent with Chinese captions](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-demo.mp4) · [Mac setup guide](docs/mac/README.md)
+
+[![Reading and listening to a chapter in Sonook for Mac](docs/mac/screenshots/demo.gif)](docs/mac/README.md)
+
+This repository contains the Swift engine and the `sonook` command-line tool. Use the CLI to make a book chapter by chapter, inspect the script, or pick up a batch after a break. The Mac app and CLI share the same local library.
 
 ## What you can make
 
-- **Verbatim audiobooks.** Import TXT, Markdown or EPUB. Lock a voice for each character, check readings with local ASR and export universally playable M4A (default), chapter-marked M4B, or WAV.
-- **Story-aware soundscapes.** Place ambience and foley against scene and segment cues. Mix a local sound library under the voices while keeping the dry recordings for later edits.
-- **Authorized audio drama.** Give explicit adaptation permission for a project. Adapt dialogue and narration into a script that retains source-byte references.
-- **Private podcasts.** Ingest local notes, plan a solo or two-host episode, and trace statements and inferences to cited excerpts.
-- **Offline distribution and sync.** Publish a chapter-addressable `.audiopack`. A loopback server offers pairing, resumable downloads, playback sync and context queries bounded by the listener's progress.
+- **Audiobooks.** Import TXT, Markdown or EPUB, choose a voice for each character and check the finished recording against the text. Export M4A, M4B with chapter markers, or WAV.
+- **Soundscapes.** Bring up the rain when a scene moves outside and lower it under the dialogue. Keep a clean copy of the voices for later edits.
+- **Audio drama.** Enable adaptation for a story you have permission to adapt. Turn narration into scenes and trace each line back to the manuscript.
+- **Podcasts.** Make a solo episode or a conversation between two hosts from your notes. Follow the citations back to the source.
+- **Listening on other devices.** Pair a player, transfer chapters as an `.audiopack` and resume where you left off. You can limit answers about the story to the chapters the listener has heard.
 
 ```mermaid
 flowchart LR

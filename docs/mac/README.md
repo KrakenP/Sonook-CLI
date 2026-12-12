@@ -1,55 +1,79 @@
-# Sonook Mac · 听澜
+# 听澜 · Sonook for Mac
 
-在 Apple Silicon Mac 上把中文 TXT、Markdown 或 EPUB 书稿制作成多人有声书。打开听澜先到书架，点一本书进入它的工作台。书稿、角色参考音和生成的音频都留在本机。
+> “你看，邮戳是明天的。”
+>
+> “那就先别拆。等到明天，让写信的人亲手来开。”
 
-![听澜真机书架，三本原创样书及各自的制作状态](screenshots/shelf.png)
+这是《灯塔来信》里阿岚和老周的两句对白。在听澜里，点一句就能从那里听。点老周的名字，可以听听他换一种嗓音说这句话是什么感觉。
+
+听澜能把中文小说做成多人有声书。导入 TXT、Markdown 或 EPUB，给角色挑好声音。第一章录完就能听，余下的章节在 Mac 上接着录。
+
+**[下载听澜 1.2.0](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-arm64.dmg)**　·　[《灯塔来信》演示 · 38 秒静音字幕版](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-demo.mp4)　·　[更新说明](https://github.com/KrakenP/Sonook-CLI/releases/tag/mac-v1.2.0)
+
+Apple Silicon · macOS 14 或更高版本
+
+[![从书架打开《灯塔来信》，点击台词播放，再查看阿岚的声音](screenshots/demo.gif)](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-demo.mp4)
+
+## 先听一段
+
+打开书稿，在「角色音色」里听每个角色读自己的台词。觉得老周说话太快？解锁他的声音，改一改描述，再用同一句话试听。选好以后锁定，点「开始逐章生成」。
+
+![打开角色音色，查看阿岚的台词和声音](screenshots/cast.png)
+
+## 边读边听
+
+点正文里的任意一句，播放就从那里开始。往前翻几段看看，页面会等你读完。点「回到朗读处」，文字就跟着声音继续走。遇到标有「待复核」的句子，可以单独听一遍，再决定保留还是重录。
+
+![第一章《雨停以前》，正在读到的句子随声音高亮](screenshots/workbench.png)
+
+回到书架，下次点「继续收听」就能接着听。书多了按 **⌘F** 搜书名，打开书后用同一个快捷键搜章名或章号。
+
+![书架顶端显示上次听到的章节和时间](screenshots/shelf.png)
+
+| 想做什么 | 快捷键 |
+| --- | --- |
+| 播放或暂停 | 空格 |
+| 上一句、下一句 | ⌘↑、⌘↓ |
+| 上一章、下一章 | ⌥⌘↑、⌥⌘↓ |
+| 显示或收起角色栏 | ⇧⌘C |
+| 返回书架 | ⌘[ |
+| 按默认格式导出 | ⌘E |
 
 ## 第一次安装
 
-1. 下载 **[Sonook 1.1.0 for Apple Silicon](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.1.0/Sonook-1.1.0-arm64.dmg)**，打开 DMG，将 **Sonook** 拖入「应用程序」。支持 macOS 14 或更新版本。安装包带有 Swift / Metal 推理引擎。使用 9B 组合可以直接从这里开始。
-2. 从「应用程序」打开 Sonook。本发行包采用临时签名，未经 Apple 公证。如果 Gatekeeper 拦截，请先确认下载来源及发布页的 SHA-256，再按 Apple 的指引在「系统设置 → 隐私与安全性」批准此次打开。[Apple 安装说明](https://support.apple.com/zh-cn/102445)
-3. 首次引导会显示芯片、统一内存和书库所在磁盘的可用空间。分别选「文本分析」和「配音导演」，再点击「下载所选模型」。两处共用一个模型时只下载一份。可以先看书架，在「帮助」重开引导或硬件配置指引。
-4. 在书架点「导入书稿」，也可以将文件拖进窗口。导入后就能浏览章节。模型就绪后，点开角色，听它朗读书中原句，再开始逐章录制。
+打开 [DMG](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-arm64.dmg)，把 Sonook 拖到「应用程序」。升级时先退出旧版，再替换应用。原来的书库、角色声音和制作进度继续使用。
 
-![首次使用引导读取真实 Mac 配置并展示模型选择](screenshots/hardware.png)
+首次打开时，听澜会根据内存和磁盘空间推荐模型。想先做一本书试试，可以把「文本分析」和「配音导演」都设为 **Qwen3.5 9B**，配音选「智能」。两个选项共用同一份模型，整套下载约 **17.6 GiB**。录好的章节还需要额外空间。
 
-## 单书工作台
+![首次使用时查看内存、磁盘空间和建议模型](screenshots/hardware.png)
 
-左边是当前书的章节。点已完成的一章即可播放，点正文中的句子可以跳到它的音频。后续章节可以继续制作。返回书架可打开其他书并查看正在进行的制作。
+到「设置 → 本地模型」可以切换下载源、暂停和继续下载，或添加已有模型目录。分析模型负责整理人物和故事，导演负责每句台词由谁说、怎么说。想让同一段对白有更多表演变化，可以试试「质量」档。新设置用于下一本书。
 
-![单书工作台的章节列表、原文、说话人及播放控件](screenshots/workbench.png)
+![在本地模型设置中选择分析和导演模型，查看配音与质检模型](screenshots/models.png)
 
-在「角色音色」试听或调整角色的声音。已锁定的角色需要先主动解锁。局部重录可以仅更新受影响的片段。每本书单独保存自己的模型和声音设置。
+<details>
+<summary>各个模型做什么，要下载多大？</summary>
 
-![深色主题中的角色声卡、声线锁定及试听按钮](screenshots/cast.png)
-
-在「导出位置 → 选择导出位置」选一个文件夹，听澜会在其中创建本书专属子目录，拷入已经完成的章节，后续生成或重做的章节也输出到这里。书库保留可播放的原件。移走外接磁盘后仍可在书库收听，重新接好后按章节导出可再交付。书封的快捷菜单提供按章导出 M4A、M4B 或 WAV，以及发布到配对设备的同步书库。
-
-## 本地模型和硬件
-
-「设置 → 本地模型」可以分别更换新书的文本分析模型和配音导演。文本模型整理本章角色和前文信息，导演为台词分配说话人、语气，并在智能档选择配音引擎。旧书续做沿用导入时的选择。可选 ModelScope 或 Hugging Face 下载并校验文件，也能登记已有模型目录。初始下载需要网络，书稿的推理和合成都在本地。
-
-| 模型 | 工作内容 | 下载量约 |
+| 模型 | 用途 | 下载量约 |
 | --- | --- | ---: |
-| Qwen3.5 9B 4-bit | 文本分析或导演，使用 App 自带的 MLX 引擎 | 5.5 GiB |
-| Qwen4 35B-A3B oQ4e MTP | 文本分析或导演，另需带 Qwen4 MTP 支持的 oMLX 及其本地 Python 运行环境 | 32.8 GiB |
-| Breeze TTS 2 8-bit | 角色参考音、智能档的特殊情绪对白 | 4.3 GiB |
-| VoxCPM2 8-bit | 旁白、智能档的普通对白 | 3.3 GiB |
-| Qwen3 ASR | 转写生成的音频，配合原文做质检 | 4.5 GiB |
-| Qwen3 TTS VoiceDesign | 较早的制作工作流使用的可选定声模型 | 4.4 GiB |
+| Qwen3.5 9B | 文本分析或配音导演，用应用自带的引擎运行 | 5.5 GiB |
+| Qwen4 35B-A3B MTP | 文本分析或配音导演，另需支持 Qwen4 MTP 的 oMLX 和本地 Python 环境 | 32.8 GiB |
+| Breeze TTS 2 | 给角色定声，演绎对白。质量档也用它读旁白 | 4.3 GiB |
+| VoxCPM2 | 读旁白和普通对白，质量档可省去 | 3.3 GiB |
+| Qwen3 ASR | 回听录音，对照原文找出可能的错读和漏读 | 4.5 GiB |
 
-两种语言岗位都用 9B 时，智能档四项权重合计约 **17.6 GiB**；书稿、制作缓存和导出的音频另占空间。指引按当前内存预算和可用运行环境估算，具体峰值随任务而变。Breeze 模型权重遵循其研究及非商业许可。[Breeze 模型许可](https://huggingface.co/mlx-community/Breeze-TTS-2-mlx-8bit)
+早期用 VoiceDesign 定声的书，可以在「旧书定声模型」里找到它。Breeze 权重适用[研究及非商业许可](https://huggingface.co/mlx-community/Breeze-TTS-2-mlx-8bit)。
 
-![本地模型设置，包含两个语言岗位、配音档位和按需下载](screenshots/models.png)
+</details>
 
-## 性能和续做
+## 把录好的书带走
 
-接电的 M5 Max（64 GB）用智能档从空书库制作同一组十章，共 686 个片段。带中断修复的基线首章可播放耗时 **14 分 12 秒**，十章 **49 分 56 秒**。启用 VoxCPM2 批处理及 Qwen4 MTP 后，首章 **13 分 34 秒**，十章 **40 分 21 秒**，十章耗时减少 **19.2%**。这组数据对应 Qwen4 组合。导演漏填对白时，听澜会补问缺失的台词；暂停后可以从检查点续做。
+右上角的「导出」可以按章保存 M4A、M4B 或 WAV。选好导出位置后，已经完成和之后录好的章节都会放进这本书的文件夹。Mac 书库里也留有一份，拔掉移动硬盘仍能听。
 
-## 书库和设备同步
+书稿和配音在本机处理。Mac 应用和命令行工具默认共用 `~/Sonook`，可以在「设置 → 存储与工作区」换位置。要在 iPhone 或 CarPlay 上听，在「设备与同步」配对，再右键点书封发布到同步书库。
 
-Mac App 和 CLI 默认共享 `~/Sonook`。可以在「设置 → 存储与工作区」更换书库位置。在「设备与同步」配对 iPhone 后，可将完成的版本发布到同步书库，在 iPhone 和 CarPlay 收听。局域网同步需主动开启并完成配对。
+安装包采用本地签名，未经 Apple 公证。[发布页](https://github.com/KrakenP/Sonook-CLI/releases/tag/mac-v1.2.0)提供 SHA-256 校验值。遇到 macOS 安装提示时可参考 [Apple 说明](https://support.apple.com/zh-cn/102445)。
 
-## English quick start
+## In English
 
-Download the Apple Silicon DMG from the release page and drag Sonook into Applications. On first launch, follow the hardware guide, pick a model for text analysis and one for dialogue direction, and download the selected set. Qwen3.5 9B runs with the bundled runtime. Import a Chinese manuscript, open its cover on the bookshelf, audition the voices and start production. Each book can deliver finished chapters to a folder of your choice.
+Turn a Chinese novel into a multi-voice audiobook on your Mac. Open the [Apple Silicon installer](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-arm64.dmg) and drag Sonook into Applications. Choose Qwen3.5 9B for both language tasks to get started. Import a manuscript, listen to the cast read a few lines, then start recording. Click a sentence to hear it, or export the chapters to take them with you.

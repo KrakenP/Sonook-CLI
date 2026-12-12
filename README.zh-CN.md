@@ -4,17 +4,21 @@
 
 [![CI](https://github.com/KrakenP/Sonook-CLI/actions/workflows/ci.yml/badge.svg)](https://github.com/KrakenP/Sonook-CLI/actions/workflows/ci.yml) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) ![Apple Silicon](https://img.shields.io/badge/macOS-14%2B-black) ![Swift](https://img.shields.io/badge/Swift-6.3%2B-orange)
 
-在 Mac 终端里，把一份书稿做成多人演播的有声书。**Sonook CLI（`sonook`）** 是为 Apple Silicon 开发的本地优先 Swift 原生音频命令行工具与音频引擎。每句录音都能找到对应的原文、说话人和质检结果。听到某句需要重录时，可以只重做这一句，保留其他已验收的录音。
+**听澜**能把中文小说做成多人有声书。先听听主角和旁白的声音，喜欢就接着录。哪一句读得不对，单独重录那一句就好。
 
-也可以使用 Mac 图形版，从封面书架进入每本书的工作台，按首次引导选择和下载本地模型。[下载 Mac 安装包及查看图文指引](docs/mac/README.md)
+[下载听澜 Mac 版](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-arm64.dmg) · [《灯塔来信》演示 · 38 秒静音字幕版](https://github.com/KrakenP/Sonook-CLI/releases/download/mac-v1.2.0/Sonook-1.2.0-demo.mp4) · [安装和选模型](docs/mac/README.md)
+
+[![打开《灯塔来信》，点一句台词开始听](docs/mac/screenshots/demo.gif)](docs/mac/README.md)
+
+这个仓库里有听澜的 Swift 引擎和命令行工具 `sonook`。在终端里，你可以只做指定的几章，查看每句台词的说话人和质检结果，也可以从上次停下的地方继续制作。Mac 版和命令行工具默认共用一个书库。
 
 ## 可以做什么
 
-- **原文保真有声书**。导入 TXT、Markdown 或 EPUB，为每个角色固定声线，用本地 ASR 回听质检，默认导出通用性最好的 M4A，也支持带章节标记的 M4B 和无损 WAV。
-- **剧情音景**。按场景铺环境音，把拟音对齐到具体片段。混音时给对白留出空间，保留干声，方便后续调整。
-- **授权广播剧**。为项目显式授权后，将对白和叙述改编成剧本。改编后的片段仍能按字节范围追溯原文。
-- **私人播客**。导入本地笔记，制作单人讲述或双人对谈的节目。脚本中的陈述和推断都可以回到引用片段核对。
-- **离线分发与同步**。把成品发布为可逐章读取的 `.audiopack`。本机回环服务支持配对、断点下载、播放进度同步，也能把上下文问答限制在听众已经听过的范围内。
+- **有声书**　导入 TXT、Markdown 或 EPUB，给每个角色选定声音。录完后听澜会回听并核对原文。可导出 M4A、带章节标记的 M4B 或 WAV。
+- **音景**　人物走到屋外时加进雨声，开口说话时把雨声调低。人声单独留一份，方便以后重新混音。
+- **广播剧**　有改编授权的作品，可以在项目中开启改编，把叙述和对白整理成分场剧本。每句台词都能回到原文核对。
+- **播客**　用自己的笔记做一期独白或双人对谈。想核对某个说法，顺着引用就能找到那段笔记。
+- **跨设备收听**　配对播放器后，按章下载 `.audiopack`，同步收听进度。边听边提问时，还可以让回答只用已经听过的内容。
 
 ```mermaid
 flowchart LR
